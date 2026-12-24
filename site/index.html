@@ -13,7 +13,7 @@
   <meta property="og:image" content="https://thevibeworks.github.io/ccpace/assets/calendar-120.png">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
-  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"ccpace","softwareVersion":"0.10.0","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","description":"Claude and Codex usage calendar: accounts, quota windows, history, forecasts, and alerts in your terminal","url":"https://thevibeworks.github.io/ccpace/","downloadUrl":"https://pypi.org/project/ccpace/","license":"https://opensource.org/licenses/MIT"}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"ccpace","softwareVersion":"0.11.0","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","description":"Claude and Codex usage bars and calendar: accounts, quota windows, history, forecasts, and alerts in your terminal","url":"https://thevibeworks.github.io/ccpace/","downloadUrl":"https://pypi.org/project/ccpace/","license":"https://opensource.org/licenses/MIT"}</script>
 </head>
 <body>
   <header class="wrap masthead">
@@ -64,8 +64,11 @@
       <pre><code><span class="comment"># Synthetic demo, no credentials</span>
 uvx ccpace --calendar --demo
 
-<span class="comment"># Your Claude and Codex accounts</span>
+<span class="comment"># Your Claude and Codex accounts as bars</span>
 uvx ccpace
+
+<span class="comment"># The calendar for your accounts</span>
+uvx ccpace --calendar
 
 <span class="comment"># One snapshot for scripts</span>
 uvx ccpace --json</code></pre>
@@ -73,8 +76,8 @@ uvx ccpace --json</code></pre>
     </section>
     <section class="limits wrap">
       <h2>Measured usage. Estimated forecasts.</h2>
-      <p>Usage comes from provider OAuth endpoints. Claude history and caches are shared with <a href="https://github.com/thevibeworks/claude-code-statusline">claude-code-statusline</a>; Codex has its own account-scoped store. Forecasts use that history; they are not promises of available capacity.</p>
-      <p>ccpace watches and warns. It does not control agent execution or redeem Codex resets. Provider endpoints can change. Claude tokens may refresh through the existing OAuth flow; Codex auth files stay read-only. Usage data stays local unless you configure notification destinations.</p>
+      <p>Claude usage comes from what Claude Code already has on your machine: ccpace makes no request to Anthropic and uses no Claude token. History is shared with <a href="https://github.com/thevibeworks/claude-code-statusline">claude-code-statusline</a>; Codex has its own account-scoped store. Forecasts use that history; they are not promises of available capacity.</p>
+      <p>Monitoring never spends a reset. Operators can review and confirm one banked reset for a selected Sub2API account. Local Codex auth files stay read-only. Usage data stays local unless you configure notification destinations.</p>
       <a href="https://github.com/thevibeworks/ccpace#data-and-limits">Data and limits ↗</a>
     </section>
   </main>

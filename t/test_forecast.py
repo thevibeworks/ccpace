@@ -536,10 +536,114 @@ def test_history_drops_uuidless_rows_and_counts_them(store, utc_now):
     assert corpus.stamp()["uuid"] == "acct-A"
 
 
+def test_history_skips_lines_that_are_not_rows(store, utc_now):
+    """Readers skip every line that is not a JSON object, the rule statusline
+    applies with `fromjson? | objects`. One stray line in any account's log
+    used to crash the load for every account."""
+    ts = int(utc_now.timestamp())
+
+    def row(t):
+        return json.dumps({
+            "type": "usage", "timestamp": t, "user": {"uuid": "acct-A"},
+            "five_hour": None, "seven_day": {"utilization": 5, "resets_at": utc_now.isoformat()},
+        })
+
+    (store / "usage.jsonl").write_text(
+        "\n".join([row(ts - 10), "[]", "7", "null", '{"type":"us', row(ts)]) + "\n"
+    )
+    rows, corpus = cc.load_account_corpus("", "acct-A")
+    assert [r.ts for r in rows] == [ts - 10, ts]
+    assert corpus.samples == 2
+
+
 def test_weekday_profile_applies_one_uuid_rule(utc_now):
     """Unlabeled rows do not slip into a uuid-partitioned forecast: the loader
     drops them, and the forecast must not disagree with the loader."""
     rows = _three_weeks(utc_now, 20) + _three_weeks(utc_now, 90, uuid="")
+    got = cc.weekday_burn_forecast(rows, "acct-A", utc_now)
+    assert got is not None
+    assert all(19 <= v <= 21 for v in got["weekday_profile"].values())
+
+
+# --- plans with no 5h cap ------------------------------------------------
+
+def _no_cap_row(ts: float, util: float, seven_reset: datetime, uuid: str = "acct-A",
+                five_hour=None) -> str:
+    return json.dumps({
+        "type": "usage", "timestamp": int(ts), "user": {"uuid": uuid},
+        "five_hour": five_hour,
+        "seven_day": {"utilization": util, "resets_at": seven_reset.isoformat()},
+    })
+
+
+def test_rows_without_a_5h_cap_still_count(store, utc_now):
+    """`five_hour: null` is a plan without a 5h cap, not a broken row. An idle
+    5h object (resets_at null) is still an echo and stays out."""
+    reset = utc_now + timedelta(days=3)
+    ts = utc_now.timestamp()
+    (store / "usage.jsonl").write_text("\n".join([
+        _no_cap_row(ts - 300, 40, reset),
+        _no_cap_row(ts - 200, 41, reset, five_hour={"utilization": 0, "resets_at": None}),
+        _no_cap_row(ts - 100, 42, reset,
+                    five_hour={"utilization": 5, "resets_at": utc_now.isoformat()}),
+    ]) + "\n")
+    rows, _ = cc.load_account_corpus("", "acct-A")
+    assert [(r.util, r.five_reset) for r in rows] == [(40, 0.0), (42, ts)]
+    assert rows[0].seven_reset == reset.timestamp()
+
+
+def test_no_cap_samples_land_on_their_period_grid(utc_now):
+    """The shared contract: slot floor((ts - period_start) / 5h), with
+    period_start = seven_day.resets_at - 7d. An echo of the previous period
+    must not be read as burn in the new one."""
+    reset = utc_now.timestamp() + 3 * DAY
+    start = reset - cc.WINDOW_7D_SEC
+    five = cc.WINDOW_5H_SEC
+
+    def at(offset, util, seven=reset):
+        return cc.Sample(start + offset, 0.0, util, "acct-A", seven)
+
+    rows = [
+        at(50, 1), at(4000, 3),                       # slot 0
+        at(3 * 3600, 88, seven=start), at(4 * 3600, 90, seven=start),  # old period
+        at(2 * five + 60, 10), at(2 * five + 3600, 14),  # slot 2
+        at(3 * five + 10, 14), at(3 * five + 100, 20),   # slot 3
+    ]
+    costs, _ = cc.build_window_history(rows, start, cc.WEEK_STRIP_WIDTH)
+    assert costs == {0: 2, 2: 4, 3: 6}
+
+
+def test_no_cap_samples_of_an_overlapping_period_stay_off_this_ledger(utc_now):
+    """A week re-anchored while the old one still runs: rows keyed to the old
+    period sit on its grid, not this one. Mixed into this ledger they put the
+    old 10..14 and the new 1..2 in one cell as 13 points of burn."""
+    reset = utc_now.timestamp() + 3 * DAY
+    start = reset - cc.WINDOW_7D_SEC
+    old_reset = start + 3 * 3600
+
+    rows = [
+        cc.Sample(start + 600, 0.0, 10, "acct-A", old_reset),
+        cc.Sample(start + 3000, 0.0, 14, "acct-A", old_reset),
+        cc.Sample(start + 4 * 3600, 0.0, 1, "acct-A", reset),
+        cc.Sample(start + 4 * 3600 + 900, 0.0, 2, "acct-A", reset),
+    ]
+    costs, _ = cc.build_window_history(rows, start, cc.WEEK_STRIP_WIDTH)
+    assert costs == {0: 1}
+
+
+def test_a_no_cap_corpus_learns_a_forecast(store, utc_now):
+    """Three weeks of `five_hour: null` samples train the same weekday model
+    as any other account; they used to be dropped, leaving no forecast."""
+    lines = []
+    for week in range(3):
+        key = utc_now - timedelta(days=20 - week * 7)
+        for day in range(7):
+            begin = (key + timedelta(days=day)).timestamp()
+            for offset, util in ((0, 20 * day), (14400, 20 * day + 20)):
+                lines.append(_no_cap_row(begin + offset, util, key + timedelta(days=7)))
+    (store / "usage.jsonl").write_text("\n".join(lines) + "\n")
+    rows, corpus = cc.load_account_corpus("", "acct-A")
+    assert corpus.samples == 42 and all(r.five_reset == 0.0 for r in rows)
     got = cc.weekday_burn_forecast(rows, "acct-A", utc_now)
     assert got is not None
     assert all(19 <= v <= 21 for v in got["weekday_profile"].values())

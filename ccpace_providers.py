@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from collections import Counter
-from dataclasses import asdict, replace
-from datetime import datetime, timezone
-from pathlib import Path
 import base64
 import fcntl
 import hashlib
@@ -14,29 +9,26 @@ import json
 import math
 import os
 import secrets
-import ssl
+import threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+from pathlib import Path
 
-import certifi
 import httpx
 
 import ccpace as cc
-from ccpace_calendar import AlertJournal, LiveSource, Meter, Observation, Snapshot
+from ccpace_calendar import (
+    AlertJournal,
+    LiveSource,
+    Meter,
+    Observation,
+    Snapshot,
+    timestamp,
+)
 
 CODEX_BASE = "https://chatgpt.com/backend-api/wham/"
-
-
-def tls_context() -> ssl.SSLContext:
-    # TLS client mode verifies the certificate chain and hostname. Loading the
-    # explicitly configured trust store also supports CLI proxy CAs whose root
-    # certificates predate Python 3.13's extra strict extension requirements.
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_verify_locations(
-        cafile=os.getenv("SSL_CERT_FILE") or certifi.where(),
-        capath=os.getenv("SSL_CERT_DIR"),
-    )
-    if extra := os.getenv("NODE_EXTRA_CA_CERTS"):
-        context.load_verify_locations(cafile=extra)
-    return context
 
 
 def number(value):
@@ -47,13 +39,6 @@ def number(value):
         and math.isfinite(value)
         else None
     )
-
-
-def timestamp(value):
-    if (numeric := number(value)) is not None:
-        return numeric if numeric > 0 else None
-    parsed = cc.parse_reset_dt(value)
-    return parsed.timestamp() if parsed and parsed.tzinfo else None
 
 
 def codex_meters(payload: dict) -> list[Meter]:
@@ -105,6 +90,10 @@ def codex_meters(payload: dict) -> list[Meter]:
                 else span
             )
             reset = timestamp(window.get("reset_at"))
+            if reset is None and (fetched := timestamp(payload.get("fetched_at"))):
+                after = number(window.get("reset_after_seconds"))
+                if after is not None and after > 0:
+                    reset = timestamp(fetched + after)
             result.append(
                 Meter(
                     key,
@@ -136,13 +125,52 @@ def atomic_json(path: Path, value):
 
 def codex_files(explicit=None):
     if explicit:
-        return list(dict.fromkeys(Path(p).expanduser().resolve() for p in explicit))
+        return list(dict.fromkeys(p.resolve() for p in cc.expand_auth_paths(explicit)))
     root = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    return sorted(
-        p
-        for p in root.glob("auth*.json")
-        if p.name == "auth.json" or p.name.startswith("auth.")
-    )
+    path = root / "auth.json"
+    try:
+        read_codex_auth(path)
+    except (OSError, ValueError):
+        return []
+    return [path]
+
+
+def read_codex_auth(path):
+    """Validate the local OAuth shape without contacting a provider."""
+    auth = json.loads(path.read_text())
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    if not isinstance(tokens, dict):
+        raise ValueError("OAuth token and account ID required")
+    token, account_id = tokens.get("access_token"), tokens.get("account_id")
+    if not all(
+        isinstance(value, str) and value.strip() for value in (token, account_id)
+    ):
+        raise ValueError("OAuth token and account ID required")
+    return tokens
+
+
+def selected_auth_files(patterns):
+    """Route generic -f inputs by schema, never by private naming conventions."""
+    claude, codex = [], []
+    for path in cc.expand_auth_paths(patterns):
+        try:
+            auth = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            raise SystemExit(
+                f"{cc.PROG}: error: cannot read auth file {path} ({type(error).__name__})"
+            ) from None
+        is_claude = isinstance(auth, dict) and isinstance(
+            auth.get("claudeAiOauth"), dict
+        )
+        is_codex = isinstance(auth, dict) and (
+            "tokens" in auth or "OPENAI_API_KEY" in auth
+        )
+        if is_claude == is_codex:
+            raise SystemExit(
+                f"{cc.PROG}: error: ambiguous or unrecognized auth format in {path}"
+            )
+        (claude if is_claude else codex).append(path)
+    return claude, codex
 
 
 def user_identity(tokens):
@@ -161,7 +189,110 @@ def user_identity(tokens):
     return None
 
 
-class CodexSource:
+def codex_history(root, owner, provider):
+    result = []
+    for path in (root / "usage.jsonl.1", root / "usage.jsonl"):
+        try:
+            with path.open() as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if (
+                            row.get("account") == owner
+                            and row.get("provider") == provider
+                            and number(row.get("timestamp")) is not None
+                        ):
+                            result.extend(
+                                Observation(row["timestamp"], m)
+                                for m in codex_meters(row["usage"])
+                            )
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+        except OSError:
+            continue
+    return result
+
+
+def codex_snapshot(cache, root, now, *, account, source_id, interval):
+    owner, provider = cache["account"], cache["provider"]
+    data = cache["usage"]
+    readings = codex_history(root, owner, provider)
+    limits = codex_meters(data)
+    readings.extend(Observation(cache["timestamp"], m) for m in limits)
+    samples = [
+        cc.Sample(o.at, 0, o.meter.used, owner, round(o.meter.reset / 60) * 60)
+        for o in readings
+        if o.meter.key == "weekly_all" and o.meter.timed
+    ]
+    forecast = cc.weekday_burn_forecast(samples, owner, now) if samples else None
+    credits = data.get("credits") or {}
+    return Snapshot(
+        account,
+        owner,
+        str(data.get("plan_type") or ""),
+        data,
+        cache["timestamp"],
+        readings,
+        forecast,
+        max_age=max(120, interval * 2),
+        provider=provider,
+        source_id=source_id,
+        limits=limits,
+        reset_inventory=data.get("rate_limit_reset_credits"),
+        credit_balance=str(credits["balance"])
+        if isinstance(credits, dict) and credits.get("balance") is not None
+        else None,
+    )
+
+
+def record_codex_usage(root, cache, no_log):
+    atomic_json(root / "usage.cache", cache)
+    if not no_log:
+        log = root / "usage.jsonl"
+        if log.exists() and log.stat().st_size >= cc.USAGE_LOG_MAX_BYTES:
+            log.replace(root / "usage.jsonl.1")
+        with os.fdopen(
+            os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600),
+            "a",
+        ) as stream:
+            stream.write(json.dumps(cache, separators=(",", ":")) + "\n")
+
+
+def shared_for(cache, now, interval, force):
+    """How long a provider's last response answers for a new request.
+
+    The poll interval, however often a view redraws and however many ccpace
+    processes share the store. A minute when the user asked (`r`), or when a
+    window has reset since the response: that is when its numbers are wrong."""
+    at = cache.get("timestamp", 0)
+    reset = any(
+        m.reset is not None and at < m.reset <= now.timestamp()
+        for m in codex_meters(cache["usage"])
+    )
+    return cc.SHARED_USAGE_FRESH_SEC if force or reset else interval * (1 - cc.WATCH_JITTER_FRAC)
+
+
+class Paced:
+    """A source that takes a request. It asks once per `interval` however often
+    a view redraws, failures included; `r` or a window reset since the last ask
+    makes it due at once. Views tick with +/-10% jitter, so a tick a little early
+    counts: refusing it would wait for the next and halve the rate."""
+
+    asked_at = 0.0
+
+    def due(self, snapshots, now, force):
+        reset = any(
+            m.reset is not None and self.asked_at < m.reset <= now
+            for s in snapshots
+            for m in s.meters
+        )
+        if not (force or reset or now - self.asked_at >= self.interval * (1 - cc.WATCH_JITTER_FRAC)):
+            return False
+        self.asked_at = now
+        return True
+
+
+class CodexSource(Paced):
     def __init__(self, path: Path, *, interval=900, no_log=False, client=None):
         self.path = path
         self.account = (
@@ -172,75 +303,20 @@ class CodexSource:
         self.source_id = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:24]
         self.interval, self.no_log, self.client = max(60, interval), no_log, client
         self.previous = None
+        self.shown = []
         self.retry_at = 0.0
 
-    def _history(self, root, owner):
-        result = []
-        for path in (root / "usage.jsonl.1", root / "usage.jsonl"):
-            try:
-                with path.open() as stream:
-                    for line in stream:
-                        try:
-                            row = json.loads(line)
-                            if (
-                                row.get("account") == owner
-                                and row.get("provider") == "codex"
-                                and number(row.get("timestamp")) is not None
-                            ):
-                                result.extend(
-                                    Observation(row["timestamp"], m)
-                                    for m in codex_meters(row["usage"])
-                                )
-                        except (ValueError, KeyError, TypeError, AttributeError):
-                            continue
-            except OSError:
-                continue
-        return result
-
-    def _snapshot(self, cache, root, owner, now):
-        data = cache["usage"]
-        readings = self._history(root, owner)
-        limits = codex_meters(data)
-        readings.extend(Observation(cache["timestamp"], m) for m in limits)
-        samples = [
-            cc.Sample(o.at, 0, o.meter.used, owner, round(o.meter.reset / 60) * 60)
-            for o in readings
-            if o.meter.key == "weekly_all" and o.meter.timed
-        ]
-        forecast = cc.weekday_burn_forecast(samples, owner, now) if samples else None
-        credits = data.get("credits") or {}
-        return Snapshot(
-            self.account,
-            owner,
-            str(data.get("plan_type") or ""),
-            data,
-            cache["timestamp"],
-            readings,
-            forecast,
-            max_age=max(120, self.interval * 2),
-            provider="codex",
-            source_id=self.source_id,
-            limits=limits,
-            reset_inventory=data.get("rate_limit_reset_credits"),
-            credit_balance=str(credits["balance"])
-            if isinstance(credits, dict) and credits.get("balance") is not None
-            else None,
-        )
-
     def load(self, force=False):
-        now = datetime.now(cc.primary_tz() or timezone.utc)
+        now = datetime.now(timezone.utc).astimezone(cc.display_zone())
+        if self.due(self.shown, now.timestamp(), force):
+            self.shown = self._load(now, force)
+        return self.shown
+
+    def _load(self, now, force):
         owner = ""
         try:
-            auth = json.loads(self.path.read_text())
-            tokens = auth.get("tokens") or {}
-            token, account_id = tokens.get("access_token"), tokens.get("account_id")
-            if (
-                not isinstance(token, str)
-                or not isinstance(account_id, str)
-                or not token
-                or not account_id
-            ):
-                raise ValueError("OAuth token and account ID required")
+            tokens = read_codex_auth(self.path)
+            token, account_id = tokens["access_token"], tokens["account_id"]
             # Team members can share a workspace while owning separate allowances.
             # JWT claims provide routing identity, not a substitute for server auth.
             owner = hashlib.sha256(
@@ -256,6 +332,7 @@ class CodexSource:
                     cache = json.loads((root / "usage.cache").read_text())
                     if (
                         cache.get("account") != owner
+                        or cache.get("provider") != "codex"
                         or not isinstance(cache.get("usage"), dict)
                         or number(cache.get("timestamp")) is None
                     ):
@@ -266,16 +343,23 @@ class CodexSource:
                     cache
                     and 0
                     <= now.timestamp() - cache.get("timestamp", 0)
-                    < cc.SHARED_USAGE_FRESH_SEC
+                    < shared_for(cache, now, self.interval, force)
                 )
                 if cache:
-                    self.previous = self._snapshot(cache, root, owner, now)
+                    self.previous = codex_snapshot(
+                        cache,
+                        root,
+                        now,
+                        account=self.account,
+                        source_id=self.source_id,
+                        interval=self.interval,
+                    )
                 if now.timestamp() < self.retry_at and not fresh:
                     raise ValueError("Rate limited; retry after cooldown")
                 if not fresh:
                     owned_client = self.client is None
                     client = self.client or httpx.Client(
-                        verify=tls_context(), timeout=20, follow_redirects=False
+                        verify=cc.tls_context(), timeout=20, follow_redirects=False
                     )
                     try:
                         headers = {
@@ -350,27 +434,18 @@ class CodexSource:
                             "timestamp": datetime.now(timezone.utc).timestamp(),
                             "usage": data,
                         }
-                        atomic_json(root / "usage.cache", cache)
-                        if not self.no_log:
-                            log = root / "usage.jsonl"
-                            if (
-                                log.exists()
-                                and log.stat().st_size >= cc.USAGE_LOG_MAX_BYTES
-                            ):
-                                log.replace(root / "usage.jsonl.1")
-                            with os.fdopen(
-                                os.open(
-                                    log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
-                                ),
-                                "a",
-                            ) as stream:
-                                stream.write(
-                                    json.dumps(cache, separators=(",", ":")) + "\n"
-                                )
+                        record_codex_usage(root, cache, self.no_log)
                     finally:
                         if owned_client:
                             client.close()
-                self.previous = self._snapshot(cache, root, owner, now)
+                self.previous = codex_snapshot(
+                    cache,
+                    root,
+                    now,
+                    account=self.account,
+                    source_id=self.source_id,
+                    interval=self.interval,
+                )
                 return [self.previous]
         except (
             OSError,
@@ -416,46 +491,63 @@ class FleetSource:
         )
         self.journal = AlertJournal(cc.data_root() / "calendar-alerts.json", notifier)
         self.snapshots = []
+        self._grouped = {}
         self.notify = notify
+        # Claude is local files: read them every minute. The rest pace themselves.
+        self.read_every = (
+            min(self.interval, cc.LOCAL_READ_SEC)
+            if any(isinstance(s, LiveSource) for s in sources)
+            else self.interval
+        )
 
     @property
     def now(self):
-        return datetime.now(cc.primary_tz() or timezone.utc)
+        return datetime.now(timezone.utc).astimezone(cc.display_zone())
 
-    def load(self, force=False):
-        grouped = {}
+    @property
+    def errors(self):
+        return [s.error for s in self.sources if getattr(s, "error", "")]
+
+    def load(self, force=False, on_update=None):
+        grouped = dict(self._grouped)
+        lock = threading.Lock()
+
+        def publish(index, snapshots):
+            # Claude publishes individual accounts from its source thread too.
+            # Serialize delivery so an older partial batch cannot overwrite one
+            # that includes a newer observation from another provider.
+            with lock:
+                grouped[index] = list(snapshots)
+                self.snapshots = self._merge(grouped)
+                if on_update:
+                    on_update(self.snapshots)
+
+        def collect(index, source):
+            if isinstance(source, LiveSource) or getattr(
+                source, "streams_accounts", False
+            ):
+                return source.load(force, on_update=lambda rows: publish(index, rows))
+            return source.load(force)
+
         with ThreadPoolExecutor(max_workers=min(4, max(1, len(self.sources)))) as pool:
             jobs = {
-                pool.submit(source.load, force): index
+                pool.submit(collect, index, source): index
                 for index, source in enumerate(self.sources)
             }
             for future in as_completed(jobs):
                 index = jobs[future]
                 try:
-                    grouped[index] = future.result()
+                    snapshots = future.result()
                 except Exception:
                     source = self.sources[index]
-                    grouped[index] = [
+                    if hasattr(source, "error"):
+                        source.error = "Provider refresh failed"
+                    snapshots = [
                         replace(s, error="Provider refresh failed")
-                        for s in getattr(source, "snapshots", [])
+                        for s in grouped.get(index, getattr(source, "snapshots", []))
                     ]
-        # Prefer fresh evidence when two credential sources identify the same pool.
-        unique = {}
-        for index in sorted(grouped):
-            for snapshot in grouped[index]:
-                previous = unique.get(snapshot.identity)
-                if previous is None or (
-                    previous.stale(self.now) and not snapshot.stale(self.now)
-                ):
-                    unique[snapshot.identity] = snapshot
-        self.snapshots = list(unique.values())
-        labels = Counter((s.provider, s.account) for s in self.snapshots)
-        self.snapshots = [
-            replace(s, account=f"{s.account} [{s.uuid[:6] or s.source_id[:6]}]")
-            if labels[(s.provider, s.account)] > 1
-            else s
-            for s in self.snapshots
-        ]
+                publish(index, snapshots)
+        self._grouped = grouped
         try:
             if self.notify:
                 self.journal.update(self.snapshots, self.now, self.threshold)
@@ -463,36 +555,70 @@ class FleetSource:
             cc.LOGGER.warning("Calendar alerts unavailable; observations retained")
         return self.snapshots
 
+    def _merge(self, grouped):
+        # Prefer fresh evidence when two credential sources identify the same pool.
+        now = self.now
+        unique = {}
+        for index in sorted(grouped):
+            for snapshot in grouped[index]:
+                previous = unique.get(snapshot.identity)
+                if (
+                    previous is None
+                    or (previous.stale(now) and not snapshot.stale(now))
+                    or (
+                        previous.stale(now) == snapshot.stale(now)
+                        and snapshot.observed > previous.observed
+                    )
+                ):
+                    unique[snapshot.identity] = snapshot
+        snapshots = list(unique.values())
+        labels = Counter((s.provider, s.account) for s in snapshots)
+        return [
+            replace(s, account=f"{s.account} [{s.uuid[:6] or s.source_id[:6]}]")
+            if labels[(s.provider, s.account)] > 1 and not s.managed
+            else s
+            for s in snapshots
+        ]
+
 
 def build_source(args, notifier=None, *, notify=True):
     sources = []
     interval = cc.env_int("CCPACE_INTERVAL", args.interval)
-    if args.provider != "codex":
-        explicit = [p for group in args.files or [] for p in group]
-        files = explicit or cc.discover_credential_files()
-        if files or os.getenv("CLAUDE_CODE_OAUTH_TOKEN") or cc.get_os() == "darwin":
-            try:
-                credentials = cc.get_all_credentials(files, bool(explicit))
-            except SystemExit:
-                credentials = []
-            if credentials:
-                sources.append(
-                    LiveSource(
-                        credentials,
-                        interval=interval,
-                        no_log=args.no_log,
-                        log_dir=Path(args.log_dir).expanduser()
-                        if args.log_dir
-                        else None,
-                        notify=False,
-                    )
+    selected = [p for group in args.files or [] for p in group]
+    explicit, paths = selected_auth_files(selected)
+    paths.extend(p for group in args.codex_files or [] for p in group)
+    selected_files = args.files is not None or args.codex_files is not None
+    if args.provider in ("claude", "all") and (explicit or not selected_files):
+        try:
+            logins = cc.claude_logins(explicit, bool(explicit))
+        except SystemExit:
+            if explicit:
+                raise
+            logins = []
+        if logins:
+            sources.append(
+                LiveSource(
+                    logins,
+                    interval=interval,
+                    no_log=args.no_log,
+                    log_dir=Path(args.log_dir).expanduser() if args.log_dir else None,
+                    notify=False,
                 )
-    if args.provider != "claude":
-        paths = [p for group in args.codex_files or [] for p in group]
+            )
+    if args.provider in ("codex", "all") and (paths or not selected_files):
         sources.extend(
             CodexSource(path, interval=interval, no_log=args.no_log)
             for path in codex_files(paths)
         )
+    if args.provider == "sub2api" or args.sub2api:
+        from ccpace_sub2api import Sub2APIError, Sub2APISource
+
+        try:
+            sources.append(
+                Sub2APISource.configured(interval=interval, no_log=args.no_log)
+            )
+        except Sub2APIError as error:
+            raise SystemExit(f"{cc.PROG}: {error}") from None
     return FleetSource(
         sources,
         interval=interval,
@@ -503,6 +629,19 @@ def build_source(args, notifier=None, *, notify=True):
 
 
 def snapshot_json(snapshot, now):
+    limits = []
+    for meter in snapshot.meters:
+        row = asdict(meter)
+        row["observed_at"] = row.pop("observed") or snapshot.observed or None
+        if meter.reset is not None and meter.reset <= now.timestamp():
+            row["state"] = "ended"  # its last number, not a current one
+        limits.append(row)
+    if snapshot.limits is None and cc.no_five_hour_cap(snapshot.payload):
+        # The views draw no 5h meter for a plan without a 5h cap; --json keeps
+        # its v0.10 shape, where `five_hour: null` is an inactive session entry.
+        idle = asdict(Meter("session", "5h", None, None, cc.WINDOW_5H_SEC, "inactive"))
+        del idle["observed"]
+        limits.insert(0, idle | {"observed_at": snapshot.observed or None})
     return {
         "provider": snapshot.provider,
         "account": snapshot.account,
@@ -511,7 +650,8 @@ def snapshot_json(snapshot, now):
         "observed_at": snapshot.observed or None,
         "stale": snapshot.stale(now),
         "error": snapshot.error or None,
-        "limits": [asdict(m) for m in snapshot.meters],
+        "limits": limits,
         "reset_inventory": snapshot.reset_inventory,
         "credit_balance": snapshot.credit_balance,
+        **({"sub2api": asdict(snapshot.managed)} if snapshot.managed else {}),
     }

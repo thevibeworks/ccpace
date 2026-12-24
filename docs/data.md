@@ -11,7 +11,7 @@ disagrees with it is wrong.
   epoch timestamps, top-level window sections). No second dialect:
   claudex's old `{ts,label,usage:{...}}` shape is read-compatible but
   never written.
-- Raw API responses are the payload; derived numbers (pace, forecast)
+- Raw usage sections are the payload; derived numbers (pace, forecast)
   live in caches, never in the log. A log you can replay beats a log
   you must trust.
 - Unknown is not zero. Gaps in the record render as unknown, and the
@@ -23,17 +23,17 @@ disagrees with it is wrong.
       usage.jsonl, *.cache            the untagged account (see identity below)
       calendar-alerts.json            bounded derived calendar conditions/events
       calendar-alerts.lock            serializes calendar notification transitions
+      refresh-<hash>.stamp            epoch of the last `--refresh` ask, per account uuid
       providers/codex/accounts/<id>/  Codex-only quota cache and history
         usage.cache                   last successful account-scoped observation
         usage.jsonl, usage.jsonl.1     quota-only samples; same 32 MiB rotation cap
         usage.lock                    serializes reads/fetch/publication per account
+      providers/sub2api/accounts/<id>/  same quota format, isolated by server and account
       accounts/<account>/             tagged / named accounts
         usage.jsonl                   append-only samples (this spec)
         usage.jsonl.1                 single rotation backup
-        usage.cache                   raw /api/oauth/usage response + fetched_at
-        usage.err                     statusline's fetch-error state (ccpace: read never, write never)
-        profile.cache                 raw /api/oauth/profile response (mtime = fetch time)
-        prepaid_credits.cache         raw prepaid credits response + fetched_at
+        usage.cache                   newest usage reading, with when and from where
+        profile.cache                 who the account is, from the login on disk
         forecast.cache                derived weekday burn profile (rebuildable)
 
 The default root deliberately equals statusline's home: same machine,
@@ -49,6 +49,14 @@ is recorded as attempted, not confirmed. Demo mode never opens this journal.
 
 ### Account identity
 
+For Sub2API the opaque key is derived from the HTTPS origin and numeric
+account ID. The cache stores quota windows, reset inventory, paid balance,
+plan and observation time. It excludes account credentials, names, email,
+IDs of redeemed credits and raw server responses. A managed JSON row adds
+`sub2api` with the numeric ID, display label, status, scheduling flag and
+shadow flag. The optional top-level `errors` array reports source failures
+or an empty authorized roster without inventing an account.
+
 `<account>` is the write key, and it is the same key statusline uses
 for the same session:
 
@@ -63,7 +71,7 @@ for the same session:
   displayed by that tag, or `default`.
 
 Directories are where a sample was WRITTEN, not who it belongs to: the
-same account lands at the root when an untagged statusline fetched, in
+same account lands at the root when an untagged statusline logged it, in
 `accounts/<tag>/` when a tagged container did, in `accounts/<alias>/`
 when an older ccpace did. Readers therefore read every store under the
 root and partition by `user.uuid`; only without a known uuid (no profile
@@ -87,8 +95,8 @@ types (forward compatibility). `timestamp` is unix epoch seconds (int).
 
     {
       "type": "usage",
-      "timestamp": 1754870000,
-      "source": "ccpace/0.1.0",          // writer + version; statusline omits
+      "timestamp": 1754870000,            // when the reading was taken
+      "source": "ccpace/0.11.0",         // writer; statusline: "stdin", "claude-code"
       "session_id": null,                 // statusline sets; ccpace watch has none
       "user": {
         "email": "...", "name": "...", "uuid": "...",
@@ -110,8 +118,16 @@ types (forward compatibility). `timestamp` is unix epoch seconds (int).
     }
 
 ccpace additions are additive only (`source`); it never renames or
-re-nests statusline fields. Terminal weekly snapshots and idle responses
-served from cache are NOT logged — the log records observations, not echoes.
+re-nests statusline fields. ccpace logs one thing: a full reading it adopted
+from Claude Code. A reading served from the store is NOT logged again — the log
+records observations, not echoes.
+
+`five_hour: null` means the plan has no 5h cap. Such a sample still counts:
+readers key it on its 7d period's 5h grid, slot
+`floor((timestamp - period_start) / 18000)`, which is the window ending at
+`period_start + (slot + 1) * 18000`, with `period_start =
+seven_day.resets_at - 604800`. A `five_hour` object whose `resets_at` is
+null is different: an idle window echoing old numbers, not a missing cap.
 
 ### type: "session_start" / "session_end" — statusline's markers
 
@@ -130,14 +146,11 @@ writer can rotate without eating the other's history. Readers read
 
 ## Caches (derived, disposable)
 
-- profile.cache: raw profile, mtime is the fetch time. TTL 24h. The
+- profile.cache: `account` and `organization`, built from `oauthAccount` in
+  Claude Code's state file when it names the signed-in account. The
   tier chip does not depend on it: `rateLimitTier` / `subscriptionType`
   are read from the credentials file itself (the CLI keeps them there),
   so a plan change shows on the next frame with no request.
-- prepaid_credits.cache: raw response + `fetched_at`. TTL 5 min in
-  statusline, 1 h in ccpace (a balance only moves on a purchase; spend
-  is already in the usage payload). Not fetched at all when the usage
-  payload says `extra_usage.credits_ever_enabled: false`.
 - forecast.cache: `{schema, computed_at, days_history, recent_24h,
   recent_48h, weekday_profile:{"0".."6"}, hour_profile:{"0".."23"}, ...}`
   — statusline's shape, and statusline computes a SUPERSET off the same
@@ -179,57 +192,55 @@ writer can rotate without eating the other's history. Readers read
   not a gate; a reader that wants to know why two caches disagree reads
   it, and a rebuild overwrites it.
 
-## Shared fetch pool
+## Shared readings
 
-usage.cache and profile.cache are not private caches — they are the
-pool. Whichever tool fetched last serves both:
+usage.cache and profile.cache are shared, not private. The contract is
+claude-code-statusline `docs/api/state-dir.md`, version 3:
 
-- Before fetching usage, read usage.cache; a `fetched_at` younger than
-  60 s IS the fetch. Samples served from the pool are not re-logged
-  (the fetcher already logged them — one observation, one record).
-- After a successful fetch, publish it: raw response + `fetched_at`,
-  written atomically (tmp + rename) so a concurrent reader never sees
-  a torn file. Same for profile.cache (raw profile, mtime is the fetch
-  time, 24 h TTL — statusline's rule).
-- Locks (`usage.lock` etc.) are advisory between statusline processes;
-  cross-tool safety comes from atomic rename, and the worst race costs
-  one duplicate fetch, never a corrupt cache.
-- usage.err is statusline's own fetch-error cooldown. ccpace neither
-  writes it (a `Retry-After: 3600` written there would freeze every
-  statusline render on the machine) nor gates on it (a poller on a
-  15-min tick has nothing to gain from sitting out an hour, and a
-  fresh usage.cache it publishes is served by statusline regardless).
-  ccpace's own failures live in memory for the run: the last usage.cache
-  is shown at any age with a `(stale <age> · !429)` badge and the next
-  poll is the retry.
+- `fetched_at` is when the account was last heard from. `five_at` and `seven_at`
+  date the two windows, `detail_at` everything else (per-model rows, extra
+  usage): the last `/usage`. `account_uuid` says whose. ccpace never shows a file that names another
+  account.
+- For one account ccpace reads every directory of the store and takes the
+  newest `fetched_at`, then adopts `cachedUsageUtilization` from Claude Code's
+  state file if that is newer than `detail_at`. Each window keeps its later
+  reading.
+- Values of an unexpected type read as "not reported".
+- Publishing is atomic (tmp + rename), so a reader never sees a torn file. The
+  worst race costs one repeated adoption, never a corrupt cache.
+- `t/test_passive.py` runs both tools on the same files and compares what they
+  write, when `CCPACE_STATUSLINE` names a `statusline.sh`.
 
 Lower-priority mode is deliberately not part of this store. Its offer,
 active state, and separate allowance are session/request facts that are not
-present in `/api/oauth/usage`. A consumer may distinguish a capped 5h window
+present in the usage reading. A consumer may distinguish a capped 5h window
 from remaining `seven_day` headroom, but must not turn that relation into a
 claim that `/low-priority` is available.
 
-## Fetch discipline (rate-limit hygiene)
+## Limit-reset grants
 
-Defaults chosen so a fleet of watchers stays invisible to the API:
+Section `cedar_ember` of the usage reading. In the one Claude Code reading
+checked (2.1.357) it was null, so grants show only if a later version fills it.
+Field contract: claude-code-statusline `docs/api/oauth-usage.md`.
 
-- usage poll: 900 s default, minimum 60 s enforced, ±10% jitter per
-  cycle (fleet watchers must not synchronize).
-- A 5h or model-scoped cap never suppresses polling: lower-priority service
-  or another model can still move the account.
-- An aggregate 7d cap with no paid path is terminal until its own reset.
-  The in-memory snapshot yields to `r` and to any newer `usage.cache`
-  published by statusline, so the optimization never hides fresh evidence.
-- any fetch failure (429, 5xx, transport): show the last cache badged
-  stale, retry on the next tick. With nothing to show at all: doubling
-  backoff from 60 s, stretched to `Retry-After` when sent, never past
-  the poll interval — the same posture as the CLI, which retries only a
-  401 and otherwise just reports the failure.
-- profile: 24 h shared TTL; only a profile that never landed is retried
-  (every 10 min). Tier comes from the credentials file, not the profile.
-- prepaid credits: 1 h TTL, skipped when credits were never enabled,
-  same backoff file discipline as statusline (`prepaid_credits.err`
-  with retry-until epoch).
+Readers treat a null or absent section as "not reported", never as "no
+grants". A grant is live while `resets_left > 0`, `starts_at <= now <
+ends_at`, and it is not `paused`. `clears` names the sections it zeroes;
+`seven_day_overage_included` is drawn as the model-scoped pool (inferred
+from one capture, where it matched Fable's weekly percent). ccpace reads
+grants and never redeems one.
+
+## Request discipline
+
+- Anthropic: none. ccpace holds no endpoint, no token use and no borrowed client
+  identity; a test fails if one appears.
+- `--refresh` runs `claude -p "/usage"`. The claim in `refresh-<hash>.stamp` is taken
+  under an exclusive lock file before the ask, holds for 300 s for every process
+  and container on the store, and is kept on failure.
+- Codex and Sub2API: 900 s default, 60 s minimum. A source asks once per
+  interval however often it is loaded, failures included, and its cached answer
+  serves every process on the store for that long. `r`, or a window reset since
+  the last ask, makes it due at once. `Retry-After` is honoured, on `r` too.
 
 ## Forecast inputs
 

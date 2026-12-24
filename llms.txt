@@ -1,6 +1,6 @@
 # ccpace
 
-> Claude and Codex usage calendar: accounts, quota windows, history, forecasts, and alerts in your terminal.
+> Claude and Codex usage bars and calendar: accounts, quota windows, history, forecasts, and alerts in your terminal.
 
 Install with `uvx ccpace`. `--demo` needs no account;
 live usage requires a Claude or Codex subscription login.
@@ -10,12 +10,12 @@ The package includes provider collectors, the calendar model, and Textual UI.
 
 ## Docs
 
-- [ccpace](https://github.com/thevibeworks/ccpace/blob/main/README.md): Claude and Codex usage calendar for your terminal. Compare accounts, inspect quota windows, and follow forecasts and history from your own usage.
-- [Usage calendar](https://github.com/thevibeworks/ccpace/blob/main/docs/calendar-tui.md): Available in ccpace 0.10.0 as the default interactive view. Multiple accounts open an Accounts overview; `--once` and `--json` are noninteractive. All screen values and account labels below are synthetic.
+- [ccpace](https://github.com/thevibeworks/ccpace/blob/main/README.md): Claude and Codex usage in your terminal: one bar per quota window, a ledger of the week, and forecasts from your own usage. An interactive calendar adds history and alerts.
+- [Usage calendar](https://github.com/thevibeworks/ccpace/blob/main/docs/calendar-tui.md): `ccpace --calendar` opens the Calendar view and `ccpace --accounts` the Accounts overview. Bare `ccpace`, `--once`, and `--watch` print the bars instead; `--json` is noninteractive. All screen values and account labels below are synthetic.
 - [ccpace data contract (store v1)](https://github.com/thevibeworks/ccpace/blob/main/docs/data.md): The store is the product's foundation: every forecast, ledger cell, and notification derives from it. This file is the contract; code that disagrees with it is wrong.
 - [DESIGN — ccpace's language](https://github.com/thevibeworks/ccpace/blob/main/DESIGN.md): The opt-in calendar adds a week grid and hourly inspection to this compact grammar. Its interaction and evidence rules are in [Usage calendar](docs/calendar-tui.md). Spectrum uses mint usage, cyan forecasts, and rose model identity; Quiet and Paper keep the same meanings. Warm colors remain pressure signals.
 - [Contributing](https://github.com/thevibeworks/ccpace/blob/main/CONTRIBUTING.md): For a bug, include the ccpace version, operating system, terminal size, command, expected result, and actual result. Use `--calendar --demo` when it reproduces the issue. For a feature, describe the usage decision it would help someone make.
-- [Changelog](https://github.com/thevibeworks/ccpace/blob/main/CHANGELOG.md): Claude and Codex accounts now share one usage overview. Bare `ccpace` opens Accounts when several accounts are available, or the calendar for one account. Select an account to inspect its usage without changing an agent's login.
+- [Changelog](https://github.com/thevibeworks/ccpace/blob/main/CHANGELOG.md): **Upgrade if you run any older ccpace: it could sign you out of Claude Code.** ccpace refreshed Claude Code's login itself when the token was about to expire. The refresh token changes on every use. Claude Code guards that with a lock and a second look at the file; ccpace had neither, so when both refreshed at once, or ccpace's write was lost, Claude Code was left with a spent token and asked you to sign in again. That code is deleted. ccpace no longer writes a credentials file or uses a Claude token for anything.
 
 ## Optional
 

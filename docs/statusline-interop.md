@@ -9,7 +9,7 @@ shipped today.
 Two tools observe the same account state: statusline samples usage on
 every Claude Code session render; ccpace samples it from a standalone
 watch loop. Separate stores would mean half-blind forecasts in both
-tools, doubled API fetches, and two dialects of the same record.
+tools, and two dialects of the same record.
 
 ## Proposal
 
@@ -24,11 +24,10 @@ tools, doubled API fetches, and two dialects of the same record.
      `source: "<tool>/<version>"`.
    - Rotation: 32 MiB cap, single `.1` backup, `usage.jsonl.rotate.lock`
      mkdir-lock. Readers read `.1` then current.
-   - Derived caches (`forecast.cache`, `prepaid_credits.cache`,
-     `profile.cache`) keep their current shapes; any tool may rebuild
-     them, TTLs as today (forecast 1h, credits 5min, profile 24h).
+   - Derived caches (`forecast.cache`, `profile.cache`) keep their
+     current shapes; any tool may rebuild them.
    - "Any tool may rebuild them" was too loose for `forecast.cache`, the
-     one of the three that carries a learned MODEL rather than a cached
+     one that carries a learned MODEL rather than a cached
      response. It now carries `schema`, and a co-writer must stamp the
      schema it implements, merge rather than replace, and treat a
      foreign or unversioned cache as stale however fresh its timestamp.
@@ -126,9 +125,10 @@ tools, doubled API fetches, and two dialects of the same record.
    tools land in one directory per account (ccpace already reads both
    spellings).
 
-3. Rate-limit hygiene is part of the contract: TTL-gate every fetch,
-   honor Retry-After, back off exponentially, never poll accounts
-   pinned at 100% before their reset.
+3. Neither tool calls Anthropic or uses a Claude token (contract version 3,
+   ccpace 0.11 / statusline 0.42). Both read what Claude Code already has. The
+   first two versions of this contract shared fetches between the tools; sharing
+   made them fewer, not permitted.
 
 ## Why not a new `~/.claude/thevibeworks/` vendor dir
 

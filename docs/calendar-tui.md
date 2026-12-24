@@ -1,8 +1,9 @@
 # Usage calendar
 
-Available in ccpace 0.10.0 as the default interactive view. Multiple
-accounts open an Accounts overview; `--once` and `--json` are noninteractive.
-All screen values and account labels below are synthetic.
+`ccpace --calendar` opens the Calendar view and `ccpace --accounts` the
+Accounts overview. Bare `ccpace`, `--once`, and `--watch` print the bars
+instead; `--json` is noninteractive. All screen values and account labels
+below are synthetic.
 
 The implementation provides one calendar view with interval totals
 and hourly patterns, live collection, synthetic scenarios, day inspection,
@@ -69,8 +70,21 @@ allowance is exhausted. It claims a continuation path only with evidence.
 
 ## First screen
 
-One selected account, with a compact account switcher. Keep its current
-limits pinned above the calendar, even when inspecting history. The
+All accounts' current usage stays together at the top, above navigation
+and optional details. Every reported short, weekly, and scoped allowance
+shows its usage and reset even when it is not under pressure. Account rows
+also show observation age, weekly forecast and its basis, paid credits,
+and banked reset inventory when available. Narrow terminals stack the
+limits within each row. No account selection is required to see usage.
+Summary counts describe accounts, never combined quota balances. `/` filters
+provider, account, and plan; Enter opens the selected account's calendar.
+Account order and selection remain stable across refreshes. `--accounts`
+starts in Overview with the lower detail pane closed. The same
+live table remains above Calendar, History, and Alerts; it scrolls
+independently when necessary. Selecting an account changes the lower
+detail pane, never which accounts' usage is displayed above.
+
+`--calendar` opens the selected account's calendar under the live table. The
 calendar opens on the local civil week containing today; quota resets are
 events within that calendar, not calendar boundaries.
 
@@ -98,14 +112,15 @@ Daily totals may accompany the columns when space permits.
 
 ## Interaction and layout
 
-- Accounts is the starting view with multiple accounts. Selection is
+- Accounts is the starting view with `--accounts`. Selection is
   display-only, keyed by provider and account identity. `0` opens Accounts;
   `1`, `2`, and `3` retain Calendar, History, and Alerts. Ctrl+PageUp/PageDown
   cycles views. Single click selects, double-click drills in, and date
   heading clicks select a day. Horizontal wheel and Shift+wheel pan dates.
-- Calendar is the default view. Left/right selects a day; up/down selects
-  a time band. Enter opens the day inspector; Escape returns with selection
-  preserved. The account picker preserves the selected date where possible.
+- Calendar is the starting view with `--calendar`. Left/right selects a
+  day; up/down selects a time band. Enter opens the day inspector; Escape
+  returns with selection preserved. Changing the account for detail
+  preserves the selected date.
 - The inspector expands the day to hourly detail, with separate 5h, 7d all,
   and scoped tracks. Reset markers and cap observations align to one clock.
 - Calendar metric selection defaults to aggregate weekly burn. Switching
@@ -118,9 +133,15 @@ Daily totals may accompany the columns when space permits.
 - Alerts lists condition transitions and delivery state. Acknowledging a
   warning suppresses repeat attention for that condition; it does not hide
   the current cap or mark the condition resolved.
-- Refresh requests a fresh observation through the existing shared fetch
-  discipline. Browsing, changing metrics, and selecting accounts read local
+- Refresh reads Claude's files again and asks Codex and Sub2API for a fresh
+  observation. Browsing, changing metrics, and selecting accounts read local
   state; they do not trigger network traffic.
+- Claude's files are read every minute and take no request. The other providers
+  are asked every 15 minutes, or five seconds after a reset when sooner. A
+  one-second screen timer updates the next-check clock and notices
+  freshness/reset transitions for every account. Completed accounts publish
+  before the rest of the batch finishes; failures retain their own prior
+  observations. Cooldowns apply to scheduled and manual refreshes.
 - At 120 columns, the inspector can sit beside the calendar. At 80 columns,
   it replaces the calendar body. At narrow widths the same dates become an
   agenda list. Short terminals scroll the body while retaining identity,
@@ -159,10 +180,31 @@ Claude retains its shared statusline records. Codex stores quota-only
 observations under a provider/account namespace, using a workspace and user
 identity key or a source-specific key when user claims are unavailable.
 Codex collection reads the direct OAuth usage endpoint, matching CodexBar's
-documented route; named auth files can be monitored without account switching.
+documented route; explicitly selected named auth files can be monitored
+without account switching. Default discovery reads only the active auth file
+for each provider, ignoring invalid default Codex auth. Any `-f` or
+`--codex-file` selection disables discovery of unselected accounts.
 The parser uses reported durations and keeps optional reset timestamps.
-Banked reset inventory is read-only. No credentials are rewritten or reset
-credits redeemed. New Codex history starts empty.
+Local Codex credentials and banked resets stay read-only. New Codex
+history starts empty.
+
+### Sub2API
+
+Explicitly select `--provider sub2api` for managed accounts or `--sub2api`
+to add them to a local selection. The collector pages through OpenAI OAuth
+accounts and reads each account's quota with the scoped key. It keeps the
+account's numeric ID tied to its HTTPS origin. A failed quota read retains
+only that account's last observation and marks it stale.
+
+Each meter pairs usage with its local reset clock and time remaining.
+The banked count and earliest known expiry describe consumable resets.
+Use `s` to order rows by the next scheduled reset or banked expiry.
+Use `b` to inspect all reported expiry dates. Paid credit balances are separate.
+
+Only an explicit numeric ID confirmation can request a Sub2API reset. The
+collector rechecks the target, quota windows and banked inventory before
+submitting a single request. An ambiguous result needs verification before
+another attempt. Polling, notifications and demo mode never spend a reset.
 
 The current ledger and hour profile are useful inputs, but they are not
 yet a complete calendar evidence model. The current envelope attributes a
@@ -258,7 +300,7 @@ separately because provider behavior and fields can change.
   five-hour windows, weekly and possible model/feature limits.
 - [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans):
   paid continuation is separate from included usage.
-- [Statusline observed OAuth contract](https://github.com/thevibeworks/claude-code-statusline/blob/51ecf1723403fecc71502900ee2c5f974acb5710/docs/api/oauth-usage.md):
+- [Statusline usage payload](https://github.com/thevibeworks/claude-code-statusline/blob/51ecf1723403fecc71502900ee2c5f974acb5710/docs/api/oauth-usage.md):
   captured generic limits and Fable scope; subscription dollar fields
   observed null. Capture dates are in that document.
 - [Codex usage and pricing](https://learn.chatgpt.com/docs/pricing):

@@ -1,6 +1,8 @@
-"""Watch polling: an optimization may never freeze a still-moving account."""
+"""The watch loop: what it draws, when it wakes, how it ends."""
 
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from conftest import cc
 
@@ -39,54 +41,71 @@ def test_only_an_unpaid_weekly_wall_is_terminal():
     assert not cc.account_is_terminal(usage(seven=100, extra=True))
 
 
-def test_five_hour_and_scoped_caps_never_freeze_the_account():
-    terminal = {}
-    cc.update_terminal_cache("work", usage(five=100, seven=53), terminal)
-    assert terminal == {}
-    cc.update_terminal_cache("work", usage(seven=53, scoped=100), terminal)
-    assert terminal == {}
+def test_watch_draws_codex_accounts_without_claude(monkeypatch, capsys):
+    """A Codex-only watch draws its blocks and never takes the all-failed
+    path; with no Claude account Claude Code's files are not opened."""
+    from ccpace_calendar import Meter, Snapshot
 
-
-def test_weekly_wall_is_cached_until_its_own_reset(store):
-    payload = usage(seven=100)
-    terminal = {}
-    cc.update_terminal_cache("work", payload, terminal)
-
-    assert "work" in terminal
-    cached = cc.terminal_cached_usage(
-        "work", "work", terminal, datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    ok = Snapshot(
+        "work", "codex-a", "pro", {}, now.timestamp(), provider="codex",
+        limits=[Meter("session", "5h", 31, now.timestamp() + 3600, cc.WINDOW_5H_SEC)],
     )
-    assert cached is payload
+    failed = Snapshot(
+        "team", "", "", {}, 0, error="Sign in again", provider="codex", limits=[]
+    )
+
+    class Source:
+        def __init__(self, snapshot):
+            self.snapshot = snapshot
+
+        def load(self, force=False):
+            return [self.snapshot]
+
+    def no_state():
+        raise AssertionError("Claude Code's state read for no Claude account")
+
+    sleeps = []
+    monkeypatch.setattr(cc.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cc.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cc, "claude_state", no_state)
+    monkeypatch.setattr(
+        cc, "countdown_sleep", lambda secs, *a, **k: sleeps.append(secs) or "quit"
+    )
+    code = cc.info_usage_watch(
+        [], 80, 900, None, no_log=True, codex_sources=[Source(ok), Source(failed)]
+    )
+    out = capsys.readouterr().out
+    assert code == cc.EXIT_OK
+    assert "watching 2 account(s)" in out and "[codex pro]" in out
+    assert "Failed: codex team" in out and "All accounts failed" not in out
+    assert "Monitoring stopped." in out
+    assert sleeps and sleeps[0] <= 3600 + cc.RESET_POLL_GRACE  # wakes at the reset
 
 
-def test_manual_refresh_evicts_a_terminal_snapshot():
-    label = "work.credentials.json"
-    terminal = {}
-    cc.update_terminal_cache(label, usage(seven=100), terminal)
-    cc.FORCE_FETCH.add(label)
-    try:
-        assert (
-            cc.terminal_cached_usage(
-                label, "work", terminal, datetime.now(timezone.utc)
-            )
-            is None
-        )
-        assert label not in terminal
-    finally:
-        cc.FORCE_FETCH.discard(label)
+def test_watch_without_a_terminal_on_stdin_is_refused(monkeypatch, capsys):
+    """The key poll is the loop's 1 s sleep; with stdin from a pipe or
+    /dev/null it returns at once and the loop would spin, so refuse."""
+    monkeypatch.setattr(cc.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(cc.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        cc, "countdown_sleep", lambda *a, **k: pytest.fail("watch loop started")
+    )
+    assert cc.info_usage_watch([], 80, 900, None, no_log=True) == cc.EXIT_USAGE
+    assert "watching" not in capsys.readouterr().out
 
 
-def test_newer_shared_writer_breaks_the_terminal_snapshot(store):
-    label = "work.credentials.json"
-    old = usage(seven=100)
-    old["fetched_at"] = 1
-    terminal = {}
-    cc.update_terminal_cache(label, old, terminal)
+def test_sigterm_unwinds_so_the_terminal_is_restored(store, monkeypatch, capsys):
+    """The default SIGTERM kills mid key-poll and leaves the tty in cbreak
+    with echo off; an exit exception runs check_keypress's finally."""
+    import signal
 
-    moved = usage(five=100, seven=54, extra=True)
-    cc.write_shared_usage_cache("work", moved)
-    got = cc.terminal_cached_usage(label, "work", terminal, datetime.now(timezone.utc))
-
-    assert got["seven_day"]["utilization"] == 54
-    assert got["extra_usage"]["is_enabled"] is True
-    assert label not in terminal
+    installed = {}
+    monkeypatch.setattr(
+        cc.signal, "signal", lambda sig, handler: installed.__setitem__(sig, handler)
+    )
+    assert cc.main(["--demo"]) == cc.EXIT_OK
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as stop:
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+    assert stop.value.code == 128 + signal.SIGTERM

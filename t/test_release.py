@@ -52,6 +52,9 @@ def test_site_assets_exist():
         "calendar-50-paper",
         "accounts-120",
         "accounts-80",
+        "accounts-50",
+        "fleet-120",
+        "fleet-80",
         "codex-120",
     ):
         assert (ROOT / "site/assets" / f"{name}.png").read_bytes() == (

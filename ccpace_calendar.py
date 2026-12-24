@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import hashlib
 import json
@@ -24,6 +23,7 @@ SCENARIOS = (
     "credits",
     "rebase",
     "weekly-only",
+    "fleet",
 )
 MAX_GAP = 1800
 
@@ -36,6 +36,9 @@ class Meter:
     reset: float | None
     duration: int
     state: str = "active"
+    # when this number was read, if it has a clock of its own (Claude's 5h, 7d
+    # and per-model limits do); None: with the snapshot
+    observed: float | None = None
 
     @property
     def timed(self) -> bool:
@@ -82,6 +85,7 @@ def meters(payload: dict) -> list[Meter]:
             else "inactive"
             if used == 0
             else "unavailable",
+            cc.observed_at(payload, key.partition(":")[0]) or None,
         )
 
     for field_name, key, name, duration in (
@@ -91,6 +95,8 @@ def meters(payload: dict) -> list[Meter]:
         item = payload.get(field_name)
         if isinstance(item, dict):
             add(key, name, item.get("utilization"), item.get("resets_at"), duration)
+        elif key == "session" and cc.no_five_hour_cap(payload):
+            continue  # no 5h cap on this plan; not an idle window
         elif field_name in payload and item is None:
             found[key] = Meter(
                 key,
@@ -274,6 +280,25 @@ def intervals(observations: list[Observation], key: str, now: float) -> list[Int
     return result
 
 
+def timestamp(value) -> float | None:
+    """Accept positive Unix seconds or timezone-aware provider dates."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if 0 < value < 253402214400 else None
+    parsed = cc.parse_reset_dt(value)
+    if parsed and parsed.tzinfo:
+        return timestamp(parsed.timestamp())
+    return None
+
+
+@dataclass(frozen=True)
+class ManagedAccount:
+    id: int
+    label: str
+    status: str
+    schedulable: bool | None
+    shadow: bool = False
+
+
 @dataclass
 class Snapshot:
     account: str
@@ -292,10 +317,52 @@ class Snapshot:
     limits: list[Meter] | None = None
     reset_inventory: dict | None = None
     credit_balance: str | None = None
+    managed: ManagedAccount | None = None
+
+    @property
+    def banked_count(self) -> int | None:
+        if not isinstance(self.reset_inventory, dict):
+            return None
+        count = self.reset_inventory.get("available_count")
+        return count if type(count) is int and count >= 0 else None
+
+    @property
+    def reset_expiries(self) -> list[float]:
+        """Known expiry times only. The provider owns the available count."""
+        if not self.banked_count:
+            return []
+        credits = self.reset_inventory.get("credits")
+        if not isinstance(credits, list):
+            return []
+        return sorted(
+            at
+            for credit in credits
+            if isinstance(credit, dict)
+            and str(credit.get("status") or "available").lower()
+            in ("available", "active", "unused", "granted")
+            and (at := timestamp(credit.get("expires_at"))) is not None
+        )
+
+    @property
+    def provider_label(self) -> str:
+        return self.managed.label if self.managed else self.provider.title()
 
     @property
     def identity(self) -> str:
         return f"{self.provider}:{self.uuid or self.source_id or self.account}"
+
+    def read_at(self, meter: Meter) -> float:
+        return meter.observed or self.observed
+
+    def current(self, meter: Meter, now: datetime) -> bool:
+        """Is this meter's own number recent enough to reason from? At 100 an
+        old one is still a wall."""
+        return (
+            not meter.observed
+            or meter.key == "weekly_all"
+            or (meter.used or 0) >= 100
+            or now.timestamp() - meter.observed <= cc.ADVICE_MAX_AGE_SEC
+        )
 
     def stale(self, now: datetime) -> bool:
         return (
@@ -405,6 +472,43 @@ class Condition:
     provenance: str = "observed"
 
 
+def weekly_projection(snapshot: Snapshot, now: datetime, weekly: Meter):
+    """Shared weekly outlook; callers supply a fresh, current weekly meter."""
+    entry = weekly.entry(now)
+    projection = cc.project_week(snapshot.forecast, entry, now, snapshot.access_end)
+    horizon = (
+        min(weekly.reset, snapshot.access_end.timestamp())
+        if snapshot.access_end
+        else weekly.reset
+    )
+    boundary = (
+        "reset"
+        if horizon == weekly.reset
+        else snapshot.access_note or "access boundary"
+    )
+    if projection:
+        landing, dry = projection
+        provenance = "on your pattern"
+    elif entry["pace"] and entry["elapsed_frac"] >= cc.PACE_MIN_ELAPSED_FRAC:
+        landing, dry, provenance = (
+            min(
+                100,
+                weekly.used
+                + (horizon - now.timestamp())
+                * weekly.used
+                / (weekly.duration * entry["elapsed_frac"]),
+            ),
+            None,
+            "at window-average pace",
+        )
+        if landing >= 100:
+            elapsed = weekly.duration * entry["elapsed_frac"]
+            dry = now + timedelta(seconds=(100 - weekly.used) * elapsed / weekly.used)
+    else:
+        landing, dry, provenance = None, None, ""
+    return landing, dry, provenance, boundary
+
+
 def evaluate(
     snapshot: Snapshot, now: datetime, threshold: int = 90
 ) -> tuple[list[Condition], list[str]]:
@@ -431,12 +535,16 @@ def evaluate(
                 severity,
                 meter.used,
                 reset,
-                snapshot.observed,
+                snapshot.read_at(meter),
                 provenance,
             )
         )
 
-    live = [m for m in snapshot.meters if m.timed and m.reset > now.timestamp()]
+    live = [
+        m
+        for m in snapshot.meters
+        if m.timed and m.reset > now.timestamp() and snapshot.current(m, now)
+    ]
     for meter in live:
         reset = datetime.fromtimestamp(meter.reset, now.tzinfo).strftime("%a %H:%M")
         if meter.used >= 100:
@@ -468,40 +576,7 @@ def evaluate(
 
     weekly = next((m for m in live if m.key == "weekly_all"), None)
     if weekly and weekly.used < 100:
-        entry = weekly.entry(now)
-        projection = cc.project_week(snapshot.forecast, entry, now, snapshot.access_end)
-        horizon = (
-            min(weekly.reset, snapshot.access_end.timestamp())
-            if snapshot.access_end
-            else weekly.reset
-        )
-        boundary = (
-            "reset"
-            if horizon == weekly.reset
-            else snapshot.access_note or "access boundary"
-        )
-        if projection:
-            landing, dry = projection
-            provenance = "on your pattern"
-        elif entry["pace"] and entry["elapsed_frac"] >= cc.PACE_MIN_ELAPSED_FRAC:
-            landing, dry, provenance = (
-                min(
-                    100,
-                    weekly.used
-                    + (horizon - now.timestamp())
-                    * weekly.used
-                    / (weekly.duration * entry["elapsed_frac"]),
-                ),
-                None,
-                "at window-average pace",
-            )
-            if landing >= 100:
-                elapsed = weekly.duration * entry["elapsed_frac"]
-                dry = now + timedelta(
-                    seconds=(100 - weekly.used) * elapsed / weekly.used
-                )
-        else:
-            landing, dry, provenance = None, None, ""
+        landing, dry, provenance, boundary = weekly_projection(snapshot, now, weekly)
         if landing is not None:
             message = f"7d lands ~{landing:.0f}% used; ~{100 - landing:.0f}% unused at {boundary} {provenance}"
             advice.append(message)
@@ -600,11 +675,13 @@ class AlertJournal:
                     condition.id,
                     {"account": identity, "active": False, "hits": 0, "seen": 0},
                 )
-                if snapshot.observed <= state["seen"]:
+                # a condition is confirmed by a new reading of its own meter, not
+                # by another meter moving
+                if condition.observed_at <= state["seen"]:
                     continue
                 state.update(
                     account=identity,
-                    seen=snapshot.observed,
+                    seen=condition.observed_at,
                     missing=0,
                     condition=asdict(condition),
                 )
@@ -623,7 +700,6 @@ class AlertJournal:
                         snapshot.uuid if snapshot.provider == "claude" else identity,
                     )
                     or key in current
-                    or snapshot.observed <= state["seen"]
                 ):
                     continue
                 prior = Condition(**state["condition"])
@@ -637,8 +713,10 @@ class AlertJournal:
                     ),
                     None,
                 )
-                if meter is None:
-                    continue  # missing is not recovery
+                if meter is None or not snapshot.current(meter, now):
+                    continue  # missing is not recovery, nor is an old number
+                if snapshot.read_at(meter) <= state["seen"]:
+                    continue
                 if prior.event in ("pace", "threshold") and meter.used >= 100:
                     del states[key]  # escalation to a cap is not recovery
                     continue
@@ -666,7 +744,7 @@ class AlertJournal:
                         projection = (min(100, entry["pace"] * 100), None)
                     if 100 - projection[0] >= 15:
                         continue
-                state["seen"] = snapshot.observed
+                state["seen"] = snapshot.read_at(meter)
                 state["missing"] = state.get("missing", 0) + 1
                 if state["missing"] < 2 and not new_window:
                     continue
@@ -680,7 +758,7 @@ class AlertJournal:
                         "info",
                         meter.used,
                         datetime.fromtimestamp(meter.reset, timezone.utc).isoformat(),
-                        snapshot.observed,
+                        snapshot.read_at(meter),
                     )
                     emitted.append(self._event(snapshot, recovered, "cleared", now))
                 del states[key]
@@ -718,121 +796,109 @@ class AlertJournal:
         return event
 
 
+def failure_text(code: str) -> str:
+    """A fetch-failure code in words (the stale badge's `!net`, `!429`).
+    Snapshot.error keeps the code; only the calendar's text says it this way."""
+    if code == "000":
+        return "network error"
+    if code == "429":
+        return "rate limited"
+    return f"HTTP {code}" if code.isdigit() else code
+
+
 class LiveSource:
     demo = False
 
     def __init__(
         self,
-        credentials,
+        logins,
         *,
         interval=900,
         threshold=90,
         notifier=None,
         log_dir=None,
         no_log=False,
-        trace=False,
         notify=True,
     ):
-        self.credentials, self.interval = (
-            credentials,
+        self.logins, self.interval = (
+            logins,
             max(cc.MIN_WATCH_INTERVAL, interval),
         )
-        self.threshold, self.log_dir, self.no_log, self.trace = (
-            threshold,
-            log_dir,
-            no_log,
-            trace,
-        )
-        self.tokens = {str(path): token for path, token in credentials}
-        self.terminal, self.profiles, self.snapshots = {}, {}, []
+        self.threshold, self.log_dir, self.no_log = threshold, log_dir, no_log
+        self.snapshots = []
         self.store = ObservationStore()
         self.journal = AlertJournal(cc.data_root() / "calendar-alerts.json", notifier)
-        self.profile_at = 0.0
         self.notify = notify
 
     @property
     def now(self):
-        return datetime.now(cc.primary_tz() or timezone.utc)
+        return datetime.now(timezone.utc).astimezone(cc.display_zone())
 
-    def load(self, force=False):
+    def load(self, force=False, on_update=None):
+        """Read what Claude Code left on disk; `force` has nothing to force."""
         now = self.now
-        if now.timestamp() - self.profile_at > cc.PROFILE_RETRY_SEC:
-            self.profiles.update(
-                asyncio.run(cc.fetch_all_profiles_async(self.credentials))
-            )
-            self.profile_at = now.timestamp()
+        state = cc.claude_state() if self.logins else {}
         snapshots = []
-        try:
-            if force:
-                cc.FORCE_FETCH.update(str(p) for p, _ in self.credentials)
-            for path, _ in self.credentials:
-                label, alias = str(path), cc.get_alias_from_label(str(path))
-                profile = cc.profile_with_credential_tier(
-                    self.profiles.get(label), path
+        for login in self.logins:
+            label, alias = str(login.path), cc.get_alias_from_label(str(login.path))
+            profile = cc.claude_profile(login, state, save=not self.no_log)
+            data = (
+                cc.claude_usage(
+                    login, state, profile, self.log_dir, save=not self.no_log
                 )
-                data, cached, code = cc.fetch_or_use_cache(
-                    label, path, self.terminal, self.tokens, now, self.trace
+                or {}
+            )
+            uuid = ((profile or {}).get("account") or {}).get("uuid") or ""
+            observations = self.store.read(cc.all_store_paths(self.log_dir), uuid)
+            observed = float(data.get("fetched_at") or 0)
+            if uuid and observed:
+                observations.extend(
+                    Observation(m.observed or observed, m) for m in meters(data)
                 )
-                data = data or {}
-                if data and not cached:
-                    cc.attach_prepaid(data, profile, self.tokens.get(label), label)
-                if not self.no_log and data:
-                    cc.log_usage_jsonl(label, data, cached, self.log_dir, profile)
-                if data:
-                    cc.update_terminal_cache(label, data, self.terminal)
-                uuid = ((profile or {}).get("account") or {}).get("uuid") or ""
-                observations = self.store.read(cc.all_store_paths(self.log_dir), uuid)
-                observed = float(
-                    data.get("fetched_at") or cc.LAST_FETCH_AT.get(label) or 0
-                )
-                stale = data.get("_stale") or {}
-                error = str(
-                    stale.get("code") or ("fetch failed" if code != cc.EXIT_OK else "")
-                )
-                if not data:
-                    error = "no usage observation"
-                if uuid and observed:
-                    observations.extend(Observation(observed, m) for m in meters(data))
-                forecast = cc.read_forecast_cache(alias) if uuid else None
-                if forecast and (forecast.get("corpus") or {}).get("uuid") not in (
-                    None,
+            forecast = cc.read_forecast_cache(alias) if uuid else None
+            if forecast and (forecast.get("corpus") or {}).get("uuid") not in (
+                None,
+                uuid,
+            ):
+                forecast = None
+            if forecast is None and uuid:
+                samples, corpus = cc.load_account_corpus(alias, uuid, self.log_dir)
+                forecast = cc.weekday_burn_forecast(samples, uuid, now)
+                if forecast:
+                    forecast["corpus"] = corpus.stamp()
+                    cc.write_forecast_cache(alias, forecast)
+            tier = cc.get_account_tier_label(profile)
+            access = cc.get_access_end(profile, now)
+            snapshots.append(
+                Snapshot(
+                    cc.display_alias(label),
                     uuid,
-                ):
-                    forecast = None
-                if forecast is None and uuid:
-                    samples, corpus = cc.load_account_corpus(alias, uuid, self.log_dir)
-                    forecast = cc.weekday_burn_forecast(samples, uuid, now)
-                    if forecast:
-                        forecast["corpus"] = corpus.stamp()
-                        cc.write_forecast_cache(alias, forecast)
-                tier = cc.get_account_tier_label(profile)
-                access = cc.get_access_end(profile, now)
-                snapshots.append(
-                    Snapshot(
-                        cc.display_alias(label),
-                        uuid,
-                        tier,
-                        data,
-                        observed,
-                        observations,
-                        forecast,
-                        error,
-                        max(120, 2 * self.interval),
-                        access[0] if access else None,
-                        access[1] if access else "",
-                    )
+                    tier,
+                    data,
+                    observed,
+                    observations,
+                    forecast,
+                    "" if data else cc.NO_READING,
+                    cc.AGE_MARK_SEC,
+                    access[0] if access else None,
+                    access[1] if access else "",
+                    reset_inventory=cc.grant_inventory(data, now),
                 )
-            self.snapshots = snapshots
-            try:
-                if self.notify:
-                    self.journal.update(snapshots, self.now, self.threshold)
-            except (OSError, ValueError, KeyError, TypeError):
-                cc.LOGGER.warning(
-                    "calendar alert journal unavailable; observations retained"
+            )
+            if on_update:
+                seen = {s.identity for s in snapshots}
+                on_update(
+                    snapshots + [s for s in self.snapshots if s.identity not in seen]
                 )
-            return snapshots
-        finally:
-            cc.FORCE_FETCH.clear()
+        self.snapshots = snapshots
+        try:
+            if self.notify:
+                self.journal.update(snapshots, self.now, self.threshold)
+        except (OSError, ValueError, KeyError, TypeError):
+            cc.LOGGER.warning(
+                "calendar alert journal unavailable; observations retained"
+            )
+        return snapshots
 
 
 class DemoSource:
@@ -843,9 +909,60 @@ class DemoSource:
         self.now = datetime(2026, 9, 8, 14, 20, tzinfo=cc.primary_tz() or timezone.utc)
         self.journal = AlertJournal()
 
+    def _fleet(self):
+        """Synthetic managed accounts, including missing and stale observations."""
+        now = self.now.timestamp()
+        rows = []
+        for ident, name, used, minutes, weekly, hours, expiries in (
+            (41, "atlas", 100, 36, 79, 19, [6, 72]),
+            (42, "birch", 24, 112, 35, 65, []),
+            (43, "coast", 75, 42, 100, 8, [58]),
+            (44, "delta", 38, 114, 41, 38, None),
+            (45, "elm", 15, 230, 53, 42, [3, 48, 48]),
+            (46, "fjord", 91, 17, 55, 25, []),
+            (47, "grove", 57, 136, 34, 14, [32]),
+            (48, "harbor", 8, 211, 19, 96, [50]),
+        ):
+            inventory = (
+                None
+                if expiries is None
+                else {
+                    "available_count": len(expiries),
+                    "credits": [{"expires_at": now + h * 3600} for h in expiries],
+                }
+            )
+            rows.append(
+                Snapshot(
+                    name,
+                    f"demo-managed-{ident}",
+                    "pro",
+                    {},
+                    now - (3600 if ident == 47 else 0),
+                    provider="sub2api",
+                    managed=ManagedAccount(ident, "Lab", "active", True),
+                    limits=[
+                        Meter(
+                            "session", "5h", used, now + minutes * 60, cc.WINDOW_5H_SEC
+                        ),
+                        Meter(
+                            "weekly_all",
+                            "7d all",
+                            weekly,
+                            now + hours * 3600,
+                            cc.WINDOW_7D_SEC,
+                        ),
+                    ],
+                    reset_inventory=inventory,
+                    credit_balance="24.50" if ident == 42 else None,
+                )
+            )
+        return rows
+
     def load(self, force=False):
         if force:
             self.now += timedelta(minutes=5)
+        if self.scenario == "fleet":
+            return self._fleet()
         now = self.now
         weekly_reset = now.replace(hour=9, minute=0, second=0) + timedelta(days=1)
         weekly_start = weekly_reset - timedelta(days=7)
@@ -994,7 +1111,10 @@ class DemoSource:
                     cc.WINDOW_7D_SEC,
                 ),
             ],
-            reset_inventory={"available_count": 1, "credits": []},
+            reset_inventory={
+                "available_count": 1,
+                "credits": [{"expires_at": (now + timedelta(hours=8)).timestamp()}],
+            },
             credit_balance="25",
         )
         idle = Snapshot(

@@ -17,9 +17,10 @@ wheels = [
 
 [[package]]
 name = "ccpace"
-version = "0.10.0"
+version = "0.11.0"
 source = { editable = "." }
 dependencies = [
+    { name = "certifi" },
     { name = "httpx", extra = ["socks"] },
     { name = "textual" },
 ]
@@ -31,6 +32,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "certifi" },
     { name = "httpx", extras = ["socks"] },
     { name = "textual", specifier = ">=8.2,<9" },
 ]

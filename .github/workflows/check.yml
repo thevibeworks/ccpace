@@ -25,5 +25,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+      # one test runs both tools over the same files: they share a store
+      - run: git clone -q --depth 1 https://github.com/thevibeworks/claude-code-statusline /tmp/statusline
       - run: uv run --group dev --python ${{ matrix.python }} pytest t/ -q
+        env:
+          CCPACE_STATUSLINE: /tmp/statusline/statusline.sh
       - run: uv build

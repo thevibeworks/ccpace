@@ -5,19 +5,29 @@ from __future__ import annotations
 import asyncio
 import os
 import time as clock
+from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 
-from rich.table import Table
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Button, DataTable, Footer, Select, Static, Tab, Tabs
+from textual.widgets import Button, DataTable, Footer, Input, Select, Static, Tab, Tabs
 
 import ccpace as cc
-from ccpace_calendar import CalendarModel, DemoSource, SCENARIOS, evaluate
+from ccpace_calendar import (
+    SCENARIOS,
+    CalendarModel,
+    DemoSource,
+    evaluate,
+    failure_text,
+    weekly_projection,
+)
+from ccpace_providers import FleetSource
+from ccpace_sub2api import Sub2APIError, Sub2APISource, reset_blocked
 
 THEMES = {
     "spectrum": "ccpace-spectrum",
@@ -26,6 +36,105 @@ THEMES = {
 }
 
 BAND_HOURS = 6
+
+
+def countdown(seconds):
+    """A fixed-width companion to the local reset clock."""
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "<1m"
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 1440:
+        return f"{minutes // 60}h{minutes % 60:02}m"
+    return f"{minutes // 1440}d{minutes // 60 % 24:02}h"
+
+
+class ResetScreen(ModalScreen[bool]):
+    """Inventory inspection is free. Spending requires a typed account ID."""
+
+    BINDINGS = [Binding("escape", "cancel", "Back")]
+    DEFAULT_CSS = """
+    ResetScreen { align: center middle; }
+    ResetScreen #reset-box {
+        width: 56; max-width: 96%; height: auto; max-height: 96%;
+        padding: 1 2; background: $surface; border: round $primary;
+    }
+    ResetScreen #reset-info { height: auto; }
+    ResetScreen #reset-id { margin-top: 1; }
+    ResetScreen #reset-hint { color: $text-muted; margin-top: 1; }
+    """
+
+    def __init__(self, row, now, *, can_apply):
+        super().__init__()
+        self.row, self.now = row, now
+        self.reason = reset_blocked(row, now) if can_apply else "Read-only inventory"
+
+    def compose(self):
+        row = self.row
+        theme = self.app.current_theme
+        title = row.provider_label + (f" #{row.managed.id}" if row.managed else "")
+        text = Text(f"{title}  ·  {row.account}\n", style="bold")
+        count = row.banked_count if row.banked_count is not None else "—"
+        text.append(f"\nBanked resets  {count}\n", style=theme.primary)
+        dates = Counter(
+            datetime.fromtimestamp(t, self.now.tzinfo) for t in row.reset_expiries
+        )
+        if dates:
+            text.append("Expiry dates\n", style="dim not bold")
+        for date, n in dates.items():
+            left = (date - self.now).total_seconds()
+            label = countdown(left) if left > 0 else "expired"
+            text.append(f"{n} ×  {date:%a %d %b %H:%M %Z}  ", style="not bold")
+            text.append(
+                label + "\n",
+                style=theme.warning if left <= cc.GRANT_WARN_SEC else "not bold",
+            )
+        if row.banked_count and len(row.reset_expiries) < count:
+            text.append("Some expiry dates are unavailable\n", style="dim not bold")
+        if row.credit_balance is not None:
+            text.append(f"Paid credits  {row.credit_balance}\n", style="not bold")
+        text.append("\nScheduled resets\n", style=theme.primary)
+        for meter in row.meters:
+            at = (
+                datetime.fromtimestamp(meter.reset, self.now.tzinfo)
+                if meter.reset
+                else None
+            )
+            when = f"{at:%a %d %b %H:%M}" if at else "—"
+            pct = "—" if meter.used is None else f"{meter.used:.0f}%"
+            text.append(f"{meter.name:<9}  {pct:>4}  {when}\n", style="not bold")
+        if self.reason:
+            text.append("\n" + self.reason, style="not bold")
+        else:
+            text.append(
+                "\nUse one banked reset? This cannot be undone.", style=theme.warning
+            )
+            text.append(
+                f"\nType {row.managed.id} and press Enter to confirm.", style="not bold"
+            )
+        with VerticalScroll(id="reset-box"):
+            yield Static(text, id="reset-info", markup=False)
+            if not self.reason:
+                yield Input(placeholder="Account ID", id="reset-id", type="integer")
+            yield Static("Esc  Back", id="reset-hint")
+
+    def on_mount(self):
+        if not self.reason:
+            self.query_one("#reset-id").focus()
+
+    @on(Input.Submitted, "#reset-id")
+    def confirm(self, event):
+        event.stop()
+        if not self.reason and event.value == str(self.row.managed.id):
+            self.dismiss(True)
+        else:
+            self.query_one("#reset-hint", Static).update(
+                "Account ID does not match  ·  Esc to cancel"
+            )
+
+    def action_cancel(self):
+        self.dismiss(False)
 
 
 class CalendarTable(DataTable):
@@ -55,25 +164,25 @@ class CalendarTable(DataTable):
                 self._post_selected_message()
 
     def _on_mouse_scroll_left(self, event):
-        if self.app.view == "calendar":
+        if self.id == "table" and self.app.view == "calendar":
             event.prevent_default()
             event.stop()
             self.app.pan_calendar(-7)
 
     def _on_mouse_scroll_right(self, event):
-        if self.app.view == "calendar":
+        if self.id == "table" and self.app.view == "calendar":
             event.prevent_default()
             event.stop()
             self.app.pan_calendar(7)
 
     def _on_mouse_scroll_down(self, event):
-        if event.shift and self.app.view == "calendar":
+        if self.id == "table" and event.shift and self.app.view == "calendar":
             event.prevent_default()
             event.stop()
             self.app.pan_calendar(7)
 
     def _on_mouse_scroll_up(self, event):
-        if event.shift and self.app.view == "calendar":
+        if self.id == "table" and event.shift and self.app.view == "calendar":
             event.prevent_default()
             event.stop()
             self.app.pan_calendar(-7)
@@ -84,16 +193,28 @@ class CalendarApp(App):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { background: $background; color: $foreground; }
-    #brand { height: 1; margin: 1 2 0 2; }
+    #brand { height: 1; margin: 0 2; }
     #controls { height: 1; margin: 1 1; }
     Select { border: none; margin: 0 1; }
     SelectCurrent { padding: 0 1; }
-    #account { width: 1fr; }
+    #account { display: none; }
+    #detail-account { height: 1; margin: 0 2; }
+    #live-accounts { height: 1fr; margin: 0 2; background: $background; }
+    #live-accounts > .datatable--cursor { background: $primary 16%; color: $foreground; text-style: none; }
+    #live-accounts > .datatable--even-row { background: $surface 38%; }
+    #live-accounts > .datatable--header { background: $surface; color: $foreground; text-style: bold; }
+    #live-legend { height: 1; margin: 0 2; color: $text-muted; }
     #metric { width: 22; }
     #palette { width: 17; }
     #refresh { width: 9; min-width: 9; height: 1; border: none; margin: 0 1; }
-    #limits { height: auto; margin: 0 2; }
-    #advice { height: auto; min-height: 2; margin: 1 2 0 2; }
+    #filter { display: none; height: 3; margin: 0 1; }
+    .overview #detail-account, .overview #workspace, .overview #bottom-detail { display: none; }
+    .overview #controls { display: none; }
+    #advice { height: auto; min-height: 1; margin: 0 2; }
+    .empty #live-accounts, .empty #live-legend, .empty #views,
+    .empty #filter, .empty #controls, .empty #detail-account,
+    .empty #workspace, .empty #bottom-detail { display: none; }
+    .empty #advice { height: 1fr; content-align: left middle; padding: 0 2; }
     Tabs { margin: 0 1; }
     #workspace { height: 1fr; margin: 0 2; }
     #primary { width: 1fr; }
@@ -113,9 +234,7 @@ class CalendarApp(App):
     #detail { height: auto; }
     #bottom-detail { height: 2; margin: 0 2; color: $text-muted; }
     Footer { background: $surface; }
-    .compact #brand { margin: 0 1; }
-    .compact #controls { margin: 0 0 1 0; }
-    .compact #limits, .compact #advice { margin: 0 1; }
+    .compact #controls { margin: 0; }
     .compact #workspace { margin: 0 1; }
     .compact #period { height: 1; }
     .narrow #metric { width: 17; }
@@ -127,6 +246,9 @@ class CalendarApp(App):
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("r", "refresh_data", "Refresh"),
+        Binding("b", "banked", "Banked resets"),
+        Binding("s", "sort_accounts", "Sort"),
+        Binding("slash", "filter_accounts", "Filter", show=False),
         Binding("enter", "inspect", "Inspect", show=False),
         Binding("x", "acknowledge", "Acknowledge"),
         Binding("escape", "back", "Back", show=False),
@@ -149,9 +271,12 @@ class CalendarApp(App):
         Binding("ctrl+t", "theme_mode", "Theme", show=False),
     ]
 
-    def __init__(self, source, *, theme=None):
+    def __init__(self, source, *, theme=None, view=None):
         super().__init__()
         self.source = source
+        # The view a flag asked for (--calendar / --accounts); None lets the
+        # account count choose. The first snapshots land on it.
+        self.requested_view = view
         self.snapshots = []
         self.account_index = 0
         self.metric = "weekly_all"
@@ -162,11 +287,13 @@ class CalendarApp(App):
         self.last_pan = 0.0
         self.view = "calendar"
         self.loading = False
+        self.reset_busy = False
         self.load_error = ""
         self.next_poll = 0.0
         self.rebuilding = False
         self.model = None
         self.row_metadata = []
+        self.account_rows = []
         self.last_size = (0, 0)
         self.register_theme(
             Theme(
@@ -226,9 +353,35 @@ class CalendarApp(App):
             )
         )
         self.freshness_state = None
+        self.account_filter = ""
+        self.account_order = "Source"
+        self.initial_view_chosen = False
 
     def compose(self) -> ComposeResult:
         yield Static("ccpace", id="brand", markup=False)
+        yield Static("Loading observations...", id="advice", markup=False)
+        yield Input(placeholder="Filter accounts or providers", id="filter")
+        yield CalendarTable(
+            id="live-accounts",
+            cursor_type="row",
+            cell_padding=1,
+            show_row_labels=False,
+            zebra_stripes=True,
+            cursor_foreground_priority="renderable",
+        )
+        yield Static(
+            "All limits USED / — unknown / idle = no window",
+            id="live-legend",
+            markup=False,
+        )
+        yield Tabs(
+            Tab("Overview", id="accounts"),
+            Tab("Calendar", id="calendar"),
+            Tab("History", id="history"),
+            Tab("Alerts", id="alerts"),
+            id="views",
+        )
+        yield Static("", id="detail-account", markup=False)
         with Horizontal(id="controls"):
             yield Select(
                 [("Loading accounts", "loading")],
@@ -252,15 +405,6 @@ class CalendarApp(App):
                 compact=True,
             )
             yield Button("Refresh", id="refresh", tooltip="Refresh observations")
-        yield Static("Loading observations...", id="limits", markup=False)
-        yield Static("", id="advice", markup=False)
-        yield Tabs(
-            Tab("Accounts", id="accounts"),
-            Tab("Calendar", id="calendar"),
-            Tab("History", id="history"),
-            Tab("Alerts", id="alerts"),
-            id="views",
-        )
         with Horizontal(id="workspace"):
             with Vertical(id="primary"):
                 with Horizontal(id="period"):
@@ -295,78 +439,105 @@ class CalendarApp(App):
         self.last_size = size
         self.screen.set_class(self.size.height <= 28, "compact")
         self.screen.set_class(self.size.width < 70, "narrow")
-        self.query_one("#inspector").display = self.size.width >= 115
-        self.query_one("#bottom-detail").display = self.size.width < 115
+        self.layout_view()
         if self.snapshots:
             self.draw_table()
-            self.draw_limits()
+
+    def layout_view(self):
+        self.screen.set_class(not self.snapshots, "empty")
+        overview = not self.snapshots or self.view == "accounts"
+        self.screen.set_class(overview, "overview")
+        self.query_one("#inspector").display = not overview and self.size.width >= 115
+        self.query_one("#bottom-detail").display = (
+            not overview and self.size.width < 115
+        )
+        if not overview:
+            self.query_one("#filter").display = False
+        elif self.account_filter:
+            self.query_one("#filter").display = True
 
     def tick(self):
-        if not self.query("#brand"):
+        if not self.query("#brand") or isinstance(self.screen, ResetScreen):
             return
         now = self.source.now
         mode = f"DEMO / {self.source.scenario}" if self.source.demo else "LIVE"
-        status = "refreshing" if self.loading else self.load_error or mode
-        title = Text("ccpace", style="bold")
-        title.append(f"  {status}", style="dim")
+        status = (
+            "Applying reset…"
+            if self.reset_busy
+            else "Refreshing…"
+            if self.loading
+            else mode
+        )
+        title = Text("ccpace", style=f"bold {self.current_theme.primary}")
+        title.append(f"   {status}", style=f"not bold {self.current_theme.foreground}")
         clock = now.strftime(
             "%H:%M %Z" if self.size.width < 70 else "%a %d %b %H:%M %Z"
         )
-        title.append(f"    {clock}", style="dim")
+        title.append(" " * max(2, self.size.width - 4 - title.cell_len - len(clock)))
+        title.append(clock, style=f"not bold {self.current_theme.foreground}")
         self.query_one("#brand", Static).update(title)
         if self.snapshots:
+            # Refresh relative labels together once per minute, even if each
+            # account has a different reset second. Boundaries still update now.
+            at = now.timestamp()
             state = (
-                self.snapshot.stale(now),
+                int(at // 60),
                 tuple(
-                    m.reset is not None and m.reset <= now.timestamp()
-                    for m in self.snapshot.meters
+                    (
+                        s.identity,
+                        s.stale(now),
+                        any(t <= at for t in s.reset_expiries),
+                        tuple(m.reset is not None and m.reset <= at for m in s.meters),
+                    )
+                    for s in self.snapshots
                 ),
             )
             if state != self.freshness_state:
                 self.freshness_state = state
                 self.redraw()
+            self.draw_overview_summary()
         if (
             not self.source.demo
             and not self.loading
+            and not self.reset_busy
             and now.timestamp() >= self.next_poll
         ):
             self.fetch()
 
     @work(exclusive=True)
     async def fetch(self, force=False):
-        if self.loading:
+        if self.loading or self.reset_busy:
             return
         self.loading = True
         self.tick()
         try:
-            snapshots = await asyncio.to_thread(self.source.load, force)
+            if isinstance(self.source, FleetSource):
+
+                def publish(rows):
+                    if self.is_running:
+                        try:
+                            self.call_from_thread(self.accept_snapshots, rows)
+                        except RuntimeError:
+                            # The screen can close while a provider is in flight.
+                            pass
+
+                snapshots = await asyncio.to_thread(
+                    self.source.load,
+                    force,
+                    on_update=publish,
+                )
+            else:
+                snapshots = await asyncio.to_thread(self.source.load, force)
             if not self.query("#brand"):
                 return
-            first_load = not self.snapshots
-            previous = self.snapshot.identity if self.snapshots else None
-            self.snapshots = snapshots
-            self.account_index = next(
-                (i for i, s in enumerate(snapshots) if s.identity == previous), 0
-            )
-            self.load_error = ""
-            self.rebuilding = True
-            account = self.query_one("#account", Select)
-            account.set_options(
-                [
-                    (f"{s.provider.title()} / {s.account} / {s.tier}", str(i))
-                    for i, s in enumerate(snapshots)
-                ]
-            )
-            account.value = str(self.account_index)
-            if snapshots:
-                self.sync_metrics()
-            if first_load:
-                self.view = "accounts" if len(snapshots) > 1 else "calendar"
-                self.query_one("#views", Tabs).active = self.view
-            self.rebuilding = False
-            self.redraw()
-            if first_load:
-                self.query_one("#table", DataTable).focus()
+            self.load_error = " · ".join(getattr(self.source, "errors", []))
+            self.accept_snapshots(snapshots)
+            if not self.initial_view_chosen:
+                self.initial_view_chosen = True
+                self.action_view(
+                    self.requested_view
+                    or ("accounts" if len(snapshots) > 1 else "calendar")
+                )
         except Exception as error:
             self.load_error = f"refresh failed ({type(error).__name__})"
             self.query_one("#advice", Static).update(
@@ -376,22 +547,88 @@ class CalendarApp(App):
             self.rebuilding = False
             self.loading = False
             now = self.source.now
-            delay = cc.jittered(self.source.interval)
-            resets = [
-                m.reset - now.timestamp() + cc.RESET_POLL_GRACE
-                for s in self.snapshots
-                for m in s.meters
-                if m.reset is not None and m.reset > now.timestamp()
+            delay = cc.jittered(getattr(self.source, "read_every", self.source.interval))
+            boundaries = [
+                m.reset for s in self.snapshots for m in s.meters if m.reset is not None
             ]
+            # A credit expiring is a reason to recheck inventory. It says
+            # nothing about a quota window resetting or a credit being spent.
+            boundaries.extend(
+                at
+                for s in self.snapshots
+                for at in s.reset_expiries[:1]
+                if at > s.observed
+            )
+            resets = [
+                at - now.timestamp() + cc.RESET_POLL_GRACE
+                for at in boundaries
+                if at > now.timestamp()
+            ]
+            if any(at <= now.timestamp() for at in boundaries):
+                # A boundary check can reuse a pre-reset shared response. Retry
+                # after its freshness window instead of waiting another 15m.
+                delay = min(
+                    delay, max(cc.MIN_WATCH_INTERVAL, cc.SHARED_USAGE_FRESH_SEC)
+                )
             self.next_poll = now.timestamp() + min([delay, *resets])
             self.tick()
+
+    def accept_snapshots(self, snapshots):
+        if not self.query("#brand"):
+            return
+        if not snapshots:
+            if self.loading and not self.load_error:
+                return
+            self.snapshots = []
+            self.account_rows = []
+            self.layout_view()
+            self.query_one("#live-accounts", DataTable).clear(columns=True)
+            self.query_one("#table", DataTable).clear(columns=True)
+            message = Text(self.load_error or "No accounts found", style="bold")
+            if "No OpenAI OAuth accounts" in self.load_error:
+                message.append(
+                    "\n\nCheck the key's groups, platform (openai) and account type (oauth)."
+                    "\nMonitoring needs accounts.read and openai.quota.read.",
+                    style="not bold",
+                )
+            message.append("\n\nPress r to refresh.", style=self.current_theme.primary)
+            self.query_one("#advice", Static).update(message)
+            self.refresh_bindings()
+            return
+        first = not self.snapshots
+        previous = self.snapshot.identity if self.snapshots else None
+        self.snapshots = snapshots
+        self.account_index = next(
+            (i for i, s in enumerate(snapshots) if s.identity == previous), 0
+        )
+        self.rebuilding = True
+        account = self.query_one("#account", Select)
+        account.set_options(
+            [
+                (Text(f"{s.provider_label} / {s.account} / {s.tier}"), str(i))
+                for i, s in enumerate(snapshots)
+            ]
+        )
+        account.value = str(self.account_index)
+        self.sync_metrics()
+        if first:
+            self.view = self.requested_view or "accounts"
+            self.query_one("#views", Tabs).active = self.view
+        self.rebuilding = False
+        self.redraw()
+        if first:
+            self.query_one(
+                "#live-accounts" if self.view == "accounts" else "#table", DataTable
+            ).focus()
 
     @property
     def snapshot(self):
         return self.snapshots[self.account_index]
 
     def sync_metrics(self):
-        options = [(m.name, m.key) for m in self.snapshot.meters if m.key != "session"]
+        options = [
+            (Text(m.name), m.key) for m in self.snapshot.meters if m.key != "session"
+        ]
         options = options or [("7d all", "weekly_all")]
         if self.metric not in {key for _, key in options}:
             self.metric = options[0][1]
@@ -401,145 +638,59 @@ class CalendarApp(App):
 
     def redraw(self):
         if self.snapshots:
-            self.model = CalendarModel(self.snapshot, self.source.now, self.metric)
-            self.draw_limits()
             self.draw_table()
 
     def draw_limits(self):
-        snapshot, now = self.snapshot, self.source.now
-        narrow = self.size.width < 70
-        table = Table.grid(padding=(0, 2 if narrow else 3), expand=True)
-        table.add_column(no_wrap=True)
-        table.add_column(no_wrap=True, justify="right")
-        if not narrow:
-            table.add_column(ratio=1)
-        table.add_column(no_wrap=True)
-        headings = [Text("LIMIT", style="dim"), Text("USED", style="dim")]
-        if not narrow:
-            headings.append(Text(""))
-        headings.append(Text("RESET", style="dim"))
-        table.add_row(*headings)
-        for meter in snapshot.meters:
-            expired = meter.reset is not None and meter.reset <= now.timestamp()
-            if not meter.timed:
-                status = (
-                    "No active window" if meter.state == "inactive" else "Unavailable"
+        table = self.query_one("#live-accounts", DataTable)
+        previous_rebuilding = self.rebuilding
+        self.rebuilding = True
+        scroll = table.scroll_offset
+        table.clear(columns=True)
+        self.account_rows = []
+        height = self.accounts_table(table)
+        if self.account_rows:
+            if self.snapshot.identity not in self.account_rows:
+                self.account_index = next(
+                    i
+                    for i, s in enumerate(self.snapshots)
+                    if s.identity == self.account_rows[0]
                 )
-                row = [
-                    Text(meter.name),
-                    Text(
-                        f"{meter.used:.0f}%" if meter.used is not None else "",
-                        style="dim",
-                    ),
-                ]
-                if not narrow:
-                    row.append(Text(""))
-                row.append(Text(status, style="dim"))
-                table.add_row(*row)
-                continue
-            style = (
-                "dim"
-                if snapshot.stale(now) or expired
-                else f"bold {self.current_theme.error}"
-                if meter.used >= 100
-                else self.current_theme.warning
-                if meter.used >= 80
-                else ""
+                self.query_one("#account", Select).value = str(self.account_index)
+                self.sync_metrics()
+            table.move_cursor(
+                row=self.account_rows.index(self.snapshot.identity),
+                animate=False,
+                scroll=False,
             )
-            used = "cap" if meter.used >= 100 else f"{meter.used:.0f}%"
-            identity = (
-                self.current_theme.accent
-                if meter.key.startswith("weekly_scoped")
-                else self.current_theme.primary
-            )
-            row = [Text(meter.name, style=identity), Text(used, style=style)]
-            if not narrow:
-                fill = min(24, round(meter.used / 100 * 24))
-                bar = Text("\u2501" * fill, style=style or identity)
-                bar.append("\u2500" * (24 - fill), style="dim")
-                row.append(bar)
-            reset = datetime.fromtimestamp(meter.reset, now.tzinfo).strftime(
-                "%a %d %H:%M"
-            )
-            row.append(
-                Text(reset + (" *" if expired else ""), style="dim" if expired else "")
-            )
-            table.add_row(*row)
-        if not snapshot.meters:
-            table.add_row(Text("No usage observation", style="yellow"))
-        self.query_one("#limits", Static).update(table)
-        conditions, advice = evaluate(snapshot, now, self.source.threshold)
-        text = Text()
-        pressure = [c for c in conditions if c.severity != "info"]
-        if pressure:
-            condition = sorted(
-                pressure, key=lambda c: (c.severity != "critical", c.meter != "session")
-            )[0]
-            text.append(
-                "! " + condition.message,
-                style=f"bold {self.current_theme.error}"
-                if condition.severity == "critical"
-                else self.current_theme.warning,
-            )
-            if condition.provenance != "observed" and self.size.width >= 105:
-                text.append(" / " + condition.provenance, style="dim")
-        else:
-            text.append("! " if snapshot.stale(now) else "  ")
-            text.append(
-                advice.pop(0)
-                if snapshot.stale(now) and advice
-                else "No current pressure warning",
-                style="dim",
-            )
-        text.append("\n")
-        weekly_capped = any(
-            c.event == "full" and c.meter == "weekly_all" for c in conditions
+        table.scroll_to(x=scroll.x, y=scroll.y, animate=False, immediate=True)
+        table.styles.height = (
+            "1fr"
+            if self.view == "accounts"
+            else min(height, max(4, self.size.height // 2 - 5))
         )
-        text.append(
-            "  "
-            + (
-                advice[0]
-                if advice
-                else "Weekly included allowance exhausted"
-                if weekly_capped
-                else "Forecast unavailable"
-            ),
-            style=self.current_theme.success
-            if any(c.event == "surplus" for c in conditions)
-            else "dim",
+        legend = (
+            "Used · local reset times · — unknown · idle = no active window"
+            if self.size.width >= 100
+            else "Used · local resets · — unknown"
         )
-        extra = snapshot.payload.get("extra_usage") or {}
-        if extra.get("is_enabled"):
-            amount = extra.get("used_credits")
-            limit = extra.get("monthly_limit")
-            if isinstance(amount, (int, float)) and isinstance(limit, (int, float)):
-                divisor = 10 ** int(extra.get("decimal_places", 2))
-                text.append(
-                    f"\n  Paid usage: {amount / divisor:.2f} / {limit / divisor:.2f} {extra.get('currency', 'USD')}",
-                    style="dim",
-                )
-            else:
-                text.append("\n  Paid extra usage enabled", style="dim")
-        if snapshot.provider == "codex":
-            extras = []
-            if snapshot.credit_balance is not None:
-                extras.append(f"Paid credits: {snapshot.credit_balance}")
-            inventory = snapshot.reset_inventory
-            if inventory and isinstance(inventory.get("available_count"), int):
-                extras.append(f"Banked resets: {inventory['available_count']}")
-                from ccpace_providers import timestamp
-
-                expiries = [
-                    timestamp(c.get("expires_at"))
-                    for c in inventory.get("credits") or []
-                ]
-                if dates := [t for t in expiries if t and t > now.timestamp()]:
-                    extras.append(
-                        f"next expiry {datetime.fromtimestamp(min(dates), now.tzinfo):%d %b %H:%M}"
-                    )
-            if extras:
-                text.append("\n  " + " / ".join(extras), style="dim")
-        self.query_one("#advice", Static).update(text)
+        if self.view == "accounts" and len(self.account_rows) > 1:
+            order = f"Sort  {self.account_order}"
+            legend = (
+                legend + order.rjust(self.size.width - 4 - len(legend))
+                if self.size.width >= 70
+                else order + "   ·   — unknown"
+            )
+        self.query_one("#live-legend", Static).update(
+            legend if self.account_rows else "No matching accounts"
+        )
+        self.query_one("#detail-account", Static).update(
+            Text(
+                f"{self.view.title()}   {self.snapshot.provider_label} / {self.snapshot.account}"
+                + (f"  ·  {self.snapshot.tier}" if self.snapshot.tier else "")
+            )
+        )
+        self.draw_overview_summary()
+        self.rebuilding = previous_rebuilding
 
     def midnight(self, day):
         return datetime.combine(day, time(), self.source.now.tzinfo)
@@ -588,6 +739,8 @@ class CalendarApp(App):
     def draw_table(self):
         if not self.snapshots or not self.query("#table"):
             return
+        self.layout_view()
+        self.draw_limits()
         self.model = CalendarModel(self.snapshot, self.source.now, self.metric)
         table = self.query_one("#table", DataTable)
         self.rebuilding = True
@@ -602,11 +755,9 @@ class CalendarApp(App):
         label = f"{start:%d %b} - {end:%d %b %Y} / {name}"
         legend = "points used / + partial / ~ forecast / | reset"
         if self.view == "accounts":
-            self.accounts_table(table)
-            label, legend = (
-                "Accounts / provider usage",
-                "Select an account to inspect its calendar",
-            )
+            self.rebuilding = False
+            self.refresh_bindings()
+            return
         elif self.view == "history":
             self.history_table(table)
             label, legend = (
@@ -627,7 +778,18 @@ class CalendarApp(App):
         else:
             table.add_column("Time", width=5)
             table.fixed_columns = 1
-            width = max(5, (table.size.width - 9) // 7 - 2)
+            width = max(
+                5,
+                (
+                    (
+                        table.size.width
+                        or self.size.width - (41 if self.size.width >= 115 else 4)
+                    )
+                    - 9
+                )
+                // 7
+                - 2,
+            )
             for day in range(7):
                 date = self.week + timedelta(days=day)
                 table.add_column(
@@ -668,20 +830,22 @@ class CalendarApp(App):
                 column=1 + max(0, min(6, (self.selected_date - self.week).days)),
                 animate=False,
             )
-        if self.view == "accounts" and table.row_count:
-            table.move_cursor(row=self.account_index, animate=False)
-        elif self.view in ("history", "alerts") and table.row_count:
+        if self.view in ("history", "alerts") and table.row_count:
             table.move_cursor(row=min(old_row, table.row_count - 1), animate=False)
         self.query_one("#range", Static).update(label)
         for button in ("#previous", "#today", "#next"):
             self.query_one(button).display = self.view in ("calendar", "day")
         self.query_one("#legend", Static).update(
-            legend if self.size.width >= 70 else "points used / + partial / ~ forecast"
+            legend
+            if self.size.width >= 70 or self.view == "accounts"
+            else "points used / + partial / ~ forecast"
         )
         if not table.row_count:
             self.query_one("#legend", Static).update(
                 "No alert transitions"
                 if self.view == "alerts"
+                else "No matching accounts"
+                if self.view == "accounts"
                 else "No recorded history for this account"
             )
         self.rebuilding = False
@@ -690,49 +854,448 @@ class CalendarApp(App):
         if self.focused is None:
             table.focus()
 
-    def accounts_table(self, table):
-        table.cursor_type = "row"
-        table.add_columns("Provider", "Account", "Short", "Weekly")
-        wide = self.size.width >= 100
-        if wide:
-            table.add_column("Next reset")
-        for snapshot in self.snapshots:
-            self.row_metadata.append(snapshot.identity)
-            values = []
-            for key in ("session", "weekly_all"):
-                meter = next((m for m in snapshot.meters if m.key == key), None)
-                if meter is None:
-                    value = "Unavailable"
-                elif meter.state == "inactive":
-                    value = "Not active"
-                elif meter.used is None:
-                    value = "Unavailable"
-                else:
-                    value = "cap" if meter.used >= 100 else f"{meter.used:.0f}% used"
+    def account_state(self, snapshot):
+        now = self.source.now
+        if snapshot.error == "Loading":
+            return "Loading…", None, "", []
+        if snapshot.stale(now):
+            if snapshot.managed and snapshot.error:
+                return snapshot.error, None, "stale", []
+            error = snapshot.error.lower()
+            status = (
+                "Sign in again"
+                if any(
+                    word in error
+                    for word in ("401", "403", "token", "oauth", "sign in")
+                )
+                else "Rate limited"
+                if "429" in error or "rate limit" in error
+                else "Unavailable"
+                if not snapshot.observed
+                else "Refresh failed"
+                if snapshot.error and snapshot.error != "idle"
+                else "Stale"
+            )
+            return status, None, "stale", []
+        conditions, _ = evaluate(snapshot, now, self.source.threshold)
+        pressure = sorted(
+            (c for c in conditions if c.severity != "info"),
+            key=lambda c: (c.event != "full", c.event != "pace", c.meter != "session"),
+        )
+        labels = []
+        for condition in pressure:
+            name = (
+                condition.window.removesuffix(" all")
+                if condition.meter == "weekly_all"
+                else condition.window.removeprefix("7d ")
+            )
+            suffix = (
+                "capped"
+                if condition.event == "full"
+                else "cap projected"
+                if condition.event == "pace"
+                else "pressure"
+            )
+            labels.append(f"{name} {suffix}")
+        expired = any(
+            m.reset is not None and m.reset <= now.timestamp() for m in snapshot.meters
+        )
+        if expired:
+            labels.append("Awaiting reset confirmation")
+        if snapshot.access_end and snapshot.access_end <= now:
+            labels.append("Access ended")
+        if snapshot.managed:
+            if snapshot.managed.status != "active":
+                labels.append(snapshot.managed.status.title())
+            elif snapshot.managed.schedulable is False:
+                labels.append("Scheduling off")
+        if not snapshot.meters:
+            labels.append("Limits unavailable")
+        relevant = next(
+            (m for m in snapshot.meters if pressure and m.key == pressure[0].meter),
+            None,
+        )
+        upcoming = [
+            m
+            for m in snapshot.meters
+            if m.reset is not None and m.reset > now.timestamp()
+        ]
+        relevant = relevant or (
+            min(upcoming, key=lambda m: m.reset) if upcoming else None
+        )
+        kind = (
+            "capped"
+            if any(c.event == "full" for c in pressure)
+            else "pressure"
+            if pressure
+            else "pending"
+            if expired
+            else ""
+        )
+        return " · ".join(labels) or "—", relevant, kind, conditions
+
+    def matching_accounts(self):
+        rows = [
+            s
+            for s in self.snapshots
+            if self.account_filter.casefold()
+            in (
+                f"{s.provider} {s.account} {s.tier} {s.provider_label}"
+                + (f" codex #{s.managed.id}" if s.managed else "")
+            ).casefold()
+        ]
+        now = self.source.now
+
+        def sort_time(row):
+            if row.stale(now):
+                return float("inf")
+            clocks = (
+                row.reset_expiries
+                if self.account_order == "Banked expiry"
+                else [m.reset for m in row.meters if m.reset]
+            )
+            return min(
+                (at for at in clocks if at > now.timestamp()), default=float("inf")
+            )
+
+        return rows if self.account_order == "Source" else sorted(rows, key=sort_time)
+
+    def draw_overview_summary(self):
+        counts = {"capped": 0, "pressure": 0, "stale": 0, "pending": 0}
+        visible = self.matching_accounts()
+        for snapshot in visible:
+            kind = self.account_state(snapshot)[2]
+            if kind:
+                counts[kind] += 1
+        count = (
+            f"{len(visible)}/{len(self.snapshots)}"
+            if self.account_filter
+            else str(len(self.snapshots))
+        )
+        theme = self.current_theme
+        summary = Text(f"{count} account{'s' if count != '1' else ''}", style="bold")
+        for kind, total in counts.items():
+            if total:
+                summary.append("  ·  ", style="dim")
+                color = theme.error if kind == "capped" else theme.warning
+                summary.append(f"{total} {kind}", style=color)
+        now = self.source.now
+        banked = [
+            s
+            for s in visible
+            if s.banked_count
+            and not s.stale(now)
+            and not any(at <= now.timestamp() for at in s.reset_expiries)
+        ]
+        if banked and self.size.width >= 72:
+            summary.append("  ·  ", style="dim")
+            summary.append(f"{len(banked)} with resets", style=theme.primary)
+        if not self.loading and self.load_error:
+            summary.append(f"  ·  {self.load_error}", style=theme.warning)
+        elif not self.source.demo and not self.loading and not self.reset_busy:
+            seconds = max(0, int(self.next_poll - now.timestamp()))
+            clock = f"Next check {seconds // 60:02}:{seconds % 60:02}"
+            if self.size.width - summary.cell_len >= len(clock) + 6:
+                summary.append(
+                    clock.rjust(self.size.width - 4 - summary.cell_len),
+                    style="not bold dim",
+                )
+        self.query_one("#advice", Static).update(summary)
+
+    @staticmethod
+    def observation_age(snapshot, now):
+        if not snapshot.observed:
+            return "—"
+        return CalendarApp.age_text(now.timestamp() - snapshot.observed)
+
+    @staticmethod
+    def age_text(seconds):
+        minutes = int(max(0, seconds) // 60)
+        return (
+            "<1m"
+            if minutes == 0
+            else f"{minutes}m"
+            if minutes < 60
+            else f"{minutes // 60}h"
+            if minutes < 1440
+            else f"{minutes // 1440}d"
+        )
+
+    def meter_text(self, snapshot, meter, *, width, inline=False):
+        if meter is None:
+            return Text("—", style="dim")
+        now = self.source.now
+        theme = self.current_theme
+        expired = meter.reset is not None and meter.reset <= now.timestamp()
+        # this number's own age, when the rest of the account is fresher
+        behind = now.timestamp() - (meter.observed or now.timestamp())
+        old = behind >= cc.AGE_MARK_SEC and not snapshot.stale(now)
+        muted = expired or old or snapshot.stale(now)
+        if meter.state == "inactive":
+            used, reset = "idle", "No active window"
+        else:
+            used = "—" if meter.used is None else f"{meter.used:.0f}%"
+            if expired:
+                reset = "Awaiting reset"
+            elif meter.reset is None:
+                reset = "Reset unknown"
+            else:
+                reset = datetime.fromtimestamp(meter.reset, now.tzinfo).strftime(
+                    "%a %H:%M"
+                )
+        color = (
+            theme.error
+            if (meter.used or 0) >= 100
+            else theme.warning
+            if (meter.used or 0) >= self.source.threshold
+            else theme.success
+        )
+        style = "dim" if muted or used in ("—", "idle") else f"bold {color}"
+        clock_style = "dim" if muted or not meter.reset else f"bold {theme.foreground}"
+        eta = (
+            countdown(meter.reset - now.timestamp())
+            if meter.reset and not muted
+            else ""
+        )
+        value = Text()
+        main = meter.key in ("session", "weekly_all")
+        if inline or not main:
+            label = meter.name.removesuffix(" all")
+            value.append(
+                label.ljust(4) if inline else label, style="" if main else theme.accent
+            )
+            value.append(" " + (used.rjust(4) if inline else used), style=style)
+        else:
+            value.append(used.rjust(4), style=style)
+            if width >= 16 and meter.timed and not muted:
+                cells = min(12, width - 6)
+                filled = round(cells * min(100, meter.used) / 100)
+                value.append("  " + "━" * filled, style=color)
+                value.append("─" * (cells - filled), style="dim")
+            elif eta:
+                value.append(eta.rjust(width - value.cell_len), style="dim")
+                eta = ""
+        if old and not expired:
+            mark = f" ~{self.age_text(behind)}"
+            if inline or value.cell_len + len(mark) <= width:
+                value.append(mark, style="dim")
+        value.append("  " if inline else "\n")
+        value.append(reset, style=clock_style)
+        room = width - (value.cell_len if inline else len(reset))
+        if eta and room > len(eta):
+            value.append(eta.rjust(room), style="dim")
+        return value
+
+    def weekly_outlook(self, snapshot, *, compact=False):
+        now = self.source.now
+        weekly = next(
+            (
+                m
+                for m in snapshot.meters
+                if m.key == "weekly_all" and m.timed and m.reset > now.timestamp()
+            ),
+            None,
+        )
+        if (
+            not weekly
+            or snapshot.stale(now)
+            or (snapshot.access_end and snapshot.access_end <= now)
+        ):
+            return "No forecast" if compact else "Forecast unavailable"
+        if weekly.used >= 100:
+            return "Weekly capped"
+        landing, _, provenance, boundary = weekly_projection(snapshot, now, weekly)
+        if landing is None:
+            return "No forecast" if compact else "Forecast unavailable"
+        basis = "pattern" if provenance == "on your pattern" else "avg pace"
+        if compact and boundary == "reset":
+            return f"~{max(0, 100 - landing):.0f}% left · {basis.removesuffix(' pace')}"
+        text = f"~{max(0, 100 - landing):.0f}% unused · {basis}"
+        return text + (" at access end" if boundary != "reset" else "")
+
+    def inventory_text(self, snapshot, *, separate=False, width=16):
+        text = Text()
+        now = self.source.now
+        count = snapshot.banked_count
+        expiry = next(iter(snapshot.reset_expiries), None)
+        stale = snapshot.stale(now) or bool(expiry and expiry <= now.timestamp())
+        if count is not None or snapshot.managed:
+            amount = str(count) if count is not None else "—"
+            if not separate:
+                text.append("Banked resets ", style="dim" if stale or not count else "")
+            text.append(
+                amount,
+                style="dim"
+                if stale or not count
+                else f"bold {self.current_theme.primary}",
+            )
+            if separate and count is not None:
+                text.append(" left", style="dim" if stale or not count else "")
+            if expiry:
+                at = datetime.fromtimestamp(expiry, now.tzinfo)
+                remaining = expiry - now.timestamp()
+                when = f"by {at:%d %b %H:%M}" if remaining > 0 else "Verify expiry"
                 style = (
                     "dim"
-                    if snapshot.stale(self.source.now)
-                    else self.current_theme.warning
-                    if meter and meter.used is not None and meter.used >= 80
-                    else ""
+                    if snapshot.stale(now)
+                    else f"bold {self.current_theme.warning}"
+                    if remaining <= cc.GRANT_WARN_SEC
+                    else self.current_theme.foreground
                 )
-                values.append(Text(value, style=style))
-            if wide:
-                upcoming = [
-                    m
-                    for m in snapshot.meters
-                    if m.reset is not None and m.reset > self.source.now.timestamp()
-                ]
-                next_meter = min(upcoming, key=lambda m: m.reset) if upcoming else None
-                values.append(
-                    Text(
-                        f"{next_meter.name} {datetime.fromtimestamp(next_meter.reset, self.source.now.tzinfo):%a %H:%M}"
-                        if next_meter
-                        else "",
-                        style="dim",
+                suffix = f"  exp {countdown(remaining)}" if remaining > 0 else ""
+                if separate and remaining > 0:
+                    text.append(
+                        countdown(remaining).rjust(width - text.cell_len), style=style
                     )
+                    when = ("Exp " if width >= 16 else "") + f"{at:%d %b %H:%M}"
+                if not separate and suffix and text.cell_len + len(suffix) <= width:
+                    text.append(suffix, style=style)
+                else:
+                    text.append("\n" + when, style=style)
+        if snapshot.credit_balance is not None and not separate:
+            if text:
+                text.append("\n")
+            text.append(f"Paid credits {snapshot.credit_balance}", style="dim")
+        return text
+
+    def account_notes(self, snapshot, narrow=False, *, paid=False, compact=False):
+        status, _, kind, _ = self.account_state(snapshot)
+        text = Text()
+        if status != "—":
+            text.append(
+                status.replace("cap projected", "~cap") if narrow else status,
+                style=f"bold {self.current_theme.error}"
+                if kind == "capped"
+                else self.current_theme.warning
+                if kind
+                else "dim",
+            )
+        outlook = self.weekly_outlook(snapshot, compact=compact)
+        if outlook != "Weekly capped" or "7d capped" not in status:
+            text.append(("\n" if text else "") + outlook, style="dim")
+        if paid and snapshot.credit_balance is not None:
+            label = "Paid" if compact else "Paid credits"
+            text.append(f"\n{label} {snapshot.credit_balance}", style="dim")
+        extra = snapshot.payload.get("extra_usage") or {}
+        if extra.get("is_enabled"):
+            amount, limit = extra.get("used_credits"), extra.get("monthly_limit")
+            if isinstance(amount, (int, float)) and isinstance(limit, (int, float)):
+                divisor = 10 ** int(extra.get("decimal_places", 2))
+                text.append(
+                    f"\nPaid usage: {amount / divisor:.2f}/{limit / divisor:.2f} {extra.get('currency', 'USD')}",
+                    style="dim",
                 )
-            table.add_row(snapshot.provider.title(), Text(snapshot.account), *values)
+            else:
+                text.append("\nPaid usage enabled", style="dim")
+        return text
+
+    def accounts_table(self, table):
+        available = max(32, self.size.width - 6)  # margins and vertical scrollbar
+        narrow = self.size.width < 80
+        rows = self.matching_accounts()
+        managed = not narrow and all(s.managed for s in rows)
+        bank_column = self.size.width >= 98 or managed
+        compact_bank = managed and self.size.width < 98
+        bank_width = 12 if compact_bank else 16
+        other_column = self.size.width >= 120 and any(
+            m.key not in ("session", "weekly_all") for row in rows for m in row.meters
+        )
+        if narrow:
+            widths = [12, available - 16]
+            headings = ["Account", "Used    ·    Resets"]
+        else:
+            account_width = min(25, 16 + (self.size.width - 80) // 14)
+            limit_width = 12 if self.size.width < 98 else 16
+            if compact_bank:
+                account_width, limit_width = 14, 11
+            widths = [account_width, limit_width, limit_width]
+            headings = ["Account", "5h · resets", "7d · resets"]
+            if other_column:
+                widths.append(min(24, 14 + (self.size.width - 120) // 3))
+                headings.append("Other limits")
+            if bank_column:
+                widths.append(bank_width)
+                headings.append(
+                    "Banked · exp"
+                    if compact_bank
+                    else "Banked resets"
+                    if managed
+                    else "Resets & credits"
+                )
+            headings.append(
+                "Weekly outlook" if other_column or managed else "Limits & outlook"
+            )
+            widths.append(available - sum(widths) - len(headings) * 2)
+        for heading, width in zip(headings, widths):
+            table.add_column(heading, width=width)
+        total_height = 1
+        for snapshot in rows:
+            self.account_rows.append(snapshot.identity)
+            age = self.observation_age(snapshot, self.source.now)
+            identity = Text(snapshot.account, style="bold")
+            if snapshot.managed and not snapshot.account.endswith(
+                f"#{snapshot.managed.id}"
+            ):
+                identity.append(
+                    f"  #{snapshot.managed.id}",
+                    style=f"not bold {self.current_theme.primary}",
+                )
+            identity.append("\n" + snapshot.provider_label, style="not bold")
+            identity.append(f" · {age}", style="dim not bold")
+            notes = self.account_notes(
+                snapshot, narrow, paid=managed, compact=compact_bank
+            )
+            inventory = self.inventory_text(
+                snapshot,
+                separate=managed,
+                width=bank_width if bank_column else widths[-1],
+            )
+            if narrow:
+                usage = [
+                    self.meter_text(snapshot, m, width=widths[-1], inline=True)
+                    for m in snapshot.meters
+                ]
+                if not usage:
+                    usage.append(Text("No usage observation", style="dim"))
+                if inventory:
+                    usage.append(inventory)
+                values = [identity, Text("\n").join([*usage, notes])]
+            else:
+                meters = {m.key: m for m in snapshot.meters}
+                values = [
+                    identity,
+                    *(
+                        self.meter_text(snapshot, meters.get(key), width=limit_width)
+                        for key in ("session", "weekly_all")
+                    ),
+                ]
+                extra = [
+                    self.meter_text(
+                        snapshot,
+                        m,
+                        width=widths[3] if other_column else widths[-1],
+                        inline=not other_column,
+                    )
+                    for m in snapshot.meters
+                    if m.key not in ("session", "weekly_all")
+                ]
+                if other_column:
+                    values.append(
+                        Text("\n").join(extra) if extra else Text("—", style="dim")
+                    )
+                    extra = []
+                if bank_column:
+                    values.append(inventory or Text("—", style="dim"))
+                elif inventory:
+                    extra.append(inventory)
+                values.append(Text("\n").join([*extra, notes]))
+            height = max(
+                len(value.wrap(self.console, width, overflow="fold"))
+                for value, width in zip(values, widths)
+            )
+            table.add_row(*values, height=height, key=snapshot.identity)
+            total_height += height
+        return total_height
 
     def agenda_table(self, table):
         table.cursor_type = "row"
@@ -847,47 +1410,6 @@ class CalendarApp(App):
         table = self.query_one("#table", DataTable)
         now, snapshot = self.source.now, self.snapshot
         if self.view == "accounts":
-            detail = Text(
-                f"{snapshot.provider.title()} / {snapshot.account}\n", style="bold"
-            )
-            detail.append(f"{snapshot.tier}\n\n", style="dim")
-            for meter in snapshot.meters:
-                detail.append(meter.name + "\n", style=self.current_theme.primary)
-                detail.append(
-                    (
-                        "No active window"
-                        if meter.state == "inactive"
-                        else f"{meter.used:g}% used"
-                        if meter.used is not None
-                        else "Unavailable"
-                    )
-                    + "\n"
-                )
-                if meter.reset is not None:
-                    detail.append(
-                        f"resets {datetime.fromtimestamp(meter.reset, now.tzinfo):%a %d %H:%M}\n",
-                        style="dim",
-                    )
-                detail.append("\n")
-            if snapshot.error:
-                detail.append(snapshot.error + "\n", style=self.current_theme.warning)
-            if snapshot.reset_inventory and isinstance(
-                snapshot.reset_inventory.get("available_count"), int
-            ):
-                detail.append(
-                    f"Banked resets: {snapshot.reset_inventory['available_count']}\n",
-                    style=self.current_theme.secondary,
-                )
-            if snapshot.observed:
-                detail.append(
-                    f"\nObserved {datetime.fromtimestamp(snapshot.observed, now.tzinfo):%d %b %H:%M %Z}",
-                    style="dim",
-                )
-            self.query_one("#detail", Static).update(detail)
-            self.query_one("#bottom-detail", Static).update(
-                f"{snapshot.provider.title()} / {snapshot.account} / {snapshot.tier}\n"
-                + (snapshot.error or "")
-            )
             return
         detail = Text()
         if self.view == "alerts" and self.row_metadata:
@@ -1012,7 +1534,8 @@ class CalendarApp(App):
         detail.append(f"\nAccount observed\n{observed}\n", style="dim")
         if snapshot.error:
             detail.append(
-                "Stale / " + snapshot.error + "\n", style=self.current_theme.warning
+                "Stale / " + failure_text(snapshot.error) + "\n",
+                style=self.current_theme.warning,
             )
         if snapshot.forecast:
             detail.append(
@@ -1043,7 +1566,7 @@ class CalendarApp(App):
             if self.size.width >= 70 and bucket.burn is not None:
                 compact += f" / coverage {bucket.coverage:.0%}"
         compact += f"\nObserved {observed}" + (
-            f" / stale {snapshot.error}" if snapshot.error else ""
+            f" / stale {failure_text(snapshot.error)}" if snapshot.error else ""
         )
         self.query_one("#bottom-detail", Static).update(Text(compact, style="dim"))
 
@@ -1063,20 +1586,33 @@ class CalendarApp(App):
     def row_highlighted(self, event):
         if self.rebuilding or not self.snapshots:
             return
-        if self.view == "accounts" and self.row_metadata and self.query("#table"):
-            table = self.query_one("#table", DataTable)
-            if event.cursor_row != table.cursor_row or event.cursor_row >= len(
-                self.snapshots
-            ):
-                return
-            self.account_index = event.cursor_row
-            self.query_one("#account", Select).value = str(self.account_index)
-            self.sync_metrics()
-            self.model = CalendarModel(self.snapshot, self.source.now, self.metric)
-            self.draw_limits()
-        elif self.view == "calendar":
+        if self.view == "calendar":
             self.selected_date = self.week + timedelta(days=min(6, event.cursor_row))
         self.draw_detail()
+
+    @on(DataTable.RowHighlighted, "#live-accounts")
+    def live_account_highlighted(self, event):
+        if self.rebuilding or not self.snapshots or not self.query("#live-accounts"):
+            return
+        table = self.query_one("#live-accounts", DataTable)
+        if event.cursor_row != table.cursor_row or event.cursor_row >= len(
+            self.account_rows
+        ):
+            return
+        identity = self.account_rows[event.cursor_row]
+        if identity == self.snapshot.identity:
+            return
+        self.account_index = next(
+            i for i, s in enumerate(self.snapshots) if s.identity == identity
+        )
+        self.query_one("#account", Select).value = str(self.account_index)
+        self.sync_metrics()
+        self.draw_table()
+
+    @on(DataTable.RowSelected, "#live-accounts")
+    def live_account_selected(self):
+        if self.account_rows:
+            self.action_view("calendar")
 
     @on(DataTable.CellSelected, "#table")
     @on(DataTable.RowSelected, "#table")
@@ -1094,6 +1630,10 @@ class CalendarApp(App):
     def select_changed(self, event):
         if self.rebuilding or not self.snapshots or event.value is Select.BLANK:
             return
+        # Delivered late: the widget has moved on since (a redraw set it), or the
+        # screen is coming down. Acting on it would undo the newer selection.
+        if event.value != event.select.value or not self.query("#metric"):
+            return
         if event.select.id == "palette":
             self.theme = str(event.value)
         elif event.select.id == "account" and event.value != "loading":
@@ -1110,6 +1650,8 @@ class CalendarApp(App):
     @on(Tabs.TabActivated, "#views")
     def tab_changed(self, event):
         self.view = event.tab.id
+        if self.loading and self.view != "accounts":
+            self.initial_view_chosen = True
         self.draw_table()
 
     @on(Button.Pressed)
@@ -1124,10 +1666,74 @@ class CalendarApp(App):
             actions[event.button.id]()
 
     def action_refresh_data(self):
-        if not self.loading:
+        if (
+            not self.loading
+            and not self.reset_busy
+            and not isinstance(self.screen, ResetScreen)
+        ):
             self.fetch(True)
 
+    def action_banked(self):
+        if not self.check_action("banked", ()):
+            return
+        row = self.snapshot
+        source = next(
+            (
+                s
+                for s in getattr(self.source, "sources", [])
+                if isinstance(s, Sub2APISource) and any(row is r for r in s.snapshots)
+            ),
+            None,
+        )
+
+        def confirmed(apply):
+            if (
+                apply
+                and source is not None
+                and not self.reset_busy
+                and not self.loading
+            ):
+                self.reset_busy = True
+                self.refresh_bindings()
+                self.apply_reset(source, row)
+
+        self.push_screen(
+            ResetScreen(row, self.source.now, can_apply=source is not None),
+            confirmed,
+        )
+
+    @work(group="reset")
+    async def apply_reset(self, source, row):
+        try:
+            message = await asyncio.to_thread(source.apply_reset, row)
+            self.notify(message, title="Banked reset", timeout=10)
+        except Sub2APIError as error:
+            self.notify(str(error), severity="warning", timeout=12)
+        except Exception:
+            self.notify(
+                "Check reset inventory before trying again.",
+                severity="error",
+                timeout=12,
+            )
+        finally:
+            self.reset_busy = False
+            if self.is_running:
+                self.fetch(True)
+
     def check_action(self, action, parameters):
+        if action == "sort_accounts":
+            return bool(self.view == "accounts" and len(self.account_rows) > 1)
+        if action == "banked":
+            return bool(
+                self.snapshots
+                and self.account_rows
+                and not self.reset_busy
+                and not self.loading
+                and not isinstance(self.screen, ResetScreen)
+                and (self.snapshot.managed or self.snapshot.reset_inventory is not None)
+            )
+        if action == "refresh_data":
+            return not self.reset_busy and not isinstance(self.screen, ResetScreen)
         if action == "acknowledge":
             return (
                 True
@@ -1147,7 +1753,10 @@ class CalendarApp(App):
 
     def action_inspect(self):
         self.whole_day = False
-        if self.view == "accounts":
+        if self.view == "accounts" or self.focused is self.query_one("#live-accounts"):
+            if not self.account_rows:
+                return
+            self.initial_view_chosen = True
             self.action_view("calendar")
             return
         if self.view == "history" and self.row_metadata:
@@ -1162,14 +1771,54 @@ class CalendarApp(App):
             self.draw_table()
 
     def action_back(self):
-        self.action_view("calendar")
+        if self.view == "accounts":
+            self.query_one("#filter", Input).value = ""
+            self.query_one("#filter").display = False
+            self.query_one(
+                "#live-accounts" if self.view == "accounts" else "#table", DataTable
+            ).focus()
+        else:
+            self.action_view(
+                "accounts"
+                if self.view == "calendar" and len(self.snapshots) > 1
+                else "calendar"
+            )
+
+    def action_filter_accounts(self):
+        if self.view == "accounts":
+            self.query_one("#filter").display = True
+            self.query_one("#filter", Input).focus()
+
+    def action_sort_accounts(self):
+        orders = ("Source", "Next reset", "Banked expiry")
+        self.account_order = orders[
+            (orders.index(self.account_order) + 1) % len(orders)
+        ]
+        self.redraw()
+        table = self.query_one("#live-accounts", DataTable)
+        table.move_cursor(row=table.cursor_row, animate=False, scroll=True)
+
+    @on(Input.Changed, "#filter")
+    def filter_changed(self, event):
+        self.account_filter = event.value
+        if self.view == "accounts":
+            self.draw_table()
+
+    @on(Input.Submitted, "#filter")
+    def filter_submitted(self):
+        self.query_one(
+            "#live-accounts" if self.view == "accounts" else "#table", DataTable
+        ).focus()
 
     def action_view(self, view):
+        self.initial_view_chosen = True
         self.whole_day = False
         self.view = view
         self.query_one("#views", Tabs).active = view
         self.draw_table()
-        self.query_one("#table", DataTable).focus()
+        self.query_one(
+            "#live-accounts" if self.view == "accounts" else "#table", DataTable
+        ).focus()
 
     def shift_week(self, delta):
         self.week += timedelta(days=delta)
@@ -1202,9 +1851,13 @@ class CalendarApp(App):
         self.action_view("calendar")
 
     def action_account(self):
-        if self.snapshots:
+        if self.account_rows:
+            current = self.account_rows.index(self.snapshot.identity)
+            next_id = self.account_rows[(current + 1) % len(self.account_rows)]
             self.query_one("#account", Select).value = str(
-                (self.account_index + 1) % len(self.snapshots)
+                next(
+                    i for i, row in enumerate(self.snapshots) if row.identity == next_id
+                )
             )
 
     def action_metric(self):

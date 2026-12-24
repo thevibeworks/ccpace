@@ -1,12 +1,12 @@
 [project]
 name = "ccpace"
-version = "0.10.0"
-description = "Claude and Codex usage calendar: accounts, quota windows, history, forecasts, and alerts in your terminal"
+version = "0.11.0"
+description = "Claude and Codex usage bars and calendar: accounts, quota windows, history, forecasts, and alerts in your terminal"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "thevibeworks" }]
 requires-python = ">=3.11"
-dependencies = ["httpx[socks]", "textual>=8.2,<9"]
+dependencies = ["certifi", "httpx[socks]", "textual>=8.2,<9"]
 keywords = ["claude", "claude-code", "codex", "usage", "quota", "calendar", "rate-limit"]
 classifiers = [
     "Environment :: Console",
@@ -31,10 +31,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-include = ["ccpace.py", "ccpace_calendar.py", "ccpace_providers.py", "ccpace_tui.py"]
+include = ["ccpace.py", "ccpace_calendar.py", "ccpace_providers.py", "ccpace_sub2api.py", "ccpace_tui.py"]
 
 [tool.hatch.build.targets.sdist]
-include = ["ccpace.py", "ccpace_calendar.py", "ccpace_providers.py", "ccpace_tui.py", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "DESIGN.md", "llms.txt", "docs", "site", ".claude-plugin", "t", "Makefile", "bin"]
+include = ["ccpace.py", "ccpace_calendar.py", "ccpace_providers.py", "ccpace_sub2api.py", "ccpace_tui.py", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "DESIGN.md", "llms.txt", "docs", "site", ".claude-plugin", "t", "Makefile", "bin"]
 
 [tool.pytest.ini_options]
 testpaths = ["t"]

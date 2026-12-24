@@ -10,7 +10,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import cc
+from textual.widgets import DataTable
+
 from ccpace_calendar import (
+    SCENARIOS,
     AlertJournal,
     CalendarModel,
     DemoSource,
@@ -18,14 +21,12 @@ from ccpace_calendar import (
     Meter,
     Observation,
     ObservationStore,
-    SCENARIOS,
     Snapshot,
     evaluate,
     intervals,
     meters,
 )
 from ccpace_tui import CalendarApp
-from textual.widgets import DataTable, Static
 
 
 def observation(at, used, reset, key="weekly_all"):
@@ -207,7 +208,7 @@ def test_calendar_cli_demo_does_not_discover_credentials(monkeypatch):
     monkeypatch.setattr(cc.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(cc.sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(
-        cc, "get_all_credentials", lambda *a: pytest.fail("demo discovered credentials")
+        cc, "claude_logins", lambda *a: pytest.fail("demo discovered credentials")
     )
     monkeypatch.setattr(CalendarApp, "run", lambda self: None)
     assert cc.main(["--calendar", "timeline", "--demo"]) == 0
@@ -215,43 +216,27 @@ def test_calendar_cli_demo_does_not_discover_credentials(monkeypatch):
 
 def test_demo_rejects_network_info_flags(monkeypatch):
     monkeypatch.setattr(
-        cc, "info_hello", lambda: pytest.fail("demo contacted provider")
+        cc, "refresh_through_claude", lambda *a: pytest.fail("demo asked Claude Code")
     )
     with pytest.raises(SystemExit) as error:
-        cc.main(["--demo", "--hello"])
+        cc.main(["--demo", "--refresh"])
     assert error.value.code == 2
 
 
 def test_live_collector_uses_shared_core_and_does_not_log_cached_echoes(
     store, monkeypatch, utc_tz
 ):
-    source = DemoSource()
-    demo = source.load()[0]
+    demo = DemoSource().load()[0]
     path = store / "work.credentials.json"
-    profiles = {str(path): {"account": {"uuid": "acct-a"}, "organization": {}}}
-
-    async def profile_fetch(_):
-        return profiles
-
-    monkeypatch.setattr(cc, "fetch_all_profiles_async", profile_fetch)
-    monkeypatch.setattr(cc, "profile_with_credential_tier", lambda p, _: p)
+    monkeypatch.setattr(cc, "claude_state", dict)
     monkeypatch.setattr(
         cc,
-        "fetch_or_use_cache",
-        lambda *a: (
-            {
-                **demo.payload,
-                "fetched_at": datetime.now(timezone.utc).timestamp(),
-                "_from_shared_cache": True,
-            },
-            True,
-            0,
-        ),
+        "store_usage",
+        lambda *a: {**demo.payload, "fetched_at": datetime.now(timezone.utc).timestamp()},
     )
     monkeypatch.setattr(cc, "send_notification", lambda *a: None)
-    live = LiveSource([(path, "synthetic-token")])
-    snapshots = live.load()
-    assert snapshots[0].uuid == "acct-a"
+    snapshots = LiveSource([cc.ClaudeLogin(path, "acct-a")]).load()
+    assert snapshots[0].uuid == "acct-a" and snapshots[0].meters
     assert not list(store.rglob("usage.jsonl"))
 
 
@@ -363,7 +348,7 @@ def test_demo_scenarios_render_without_live_effects(scenario, store, monkeypatch
         cc, "send_notification", lambda *a: pytest.fail("demo sent notification")
     )
     monkeypatch.setattr(
-        cc, "get_all_credentials", lambda *a: pytest.fail("demo read credentials")
+        cc, "claude_logins", lambda *a: pytest.fail("demo read credentials")
     )
 
     async def run():
@@ -436,26 +421,27 @@ def test_stale_ui_does_not_claim_exhaustion(utc_tz):
         app = CalendarApp(DemoSource("stale"))
         async with app.run_test(size=(80, 24)) as pilot:
             await loaded(app, pilot)
-            text = app.query_one("#advice", Static).render()
-            assert "exhausted" not in str(text)
-            assert "Forecast unavailable" in str(text)
+            app.action_view("calendar")
+            text = " ".join(
+                str(cell)
+                for cell in app.query_one("#live-accounts", DataTable).get_row_at(0)
+            )
+            assert "exhausted" not in text
+            assert "Forecast unavailable" in text
 
     asyncio.run(run())
 
 
 def test_journal_failure_does_not_hide_live_data(store, monkeypatch):
-    async def profiles(_):
-        return {}
-
-    monkeypatch.setattr(cc, "fetch_all_profiles_async", profiles)
-    source = DemoSource()
     payload = {
-        **source.load()[0].payload,
+        **DemoSource().load()[0].payload,
         "fetched_at": datetime.now(timezone.utc).timestamp(),
     }
-    monkeypatch.setattr(cc, "fetch_or_use_cache", lambda *a: (payload, True, 0))
-    monkeypatch.setattr(cc, "profile_with_credential_tier", lambda *a: {})
-    live = LiveSource([(store / "work.credentials.json", "synthetic")], no_log=True)
+    monkeypatch.setattr(cc, "claude_state", dict)
+    monkeypatch.setattr(cc, "store_usage", lambda *a: payload)
+    live = LiveSource(
+        [cc.ClaudeLogin(store / "work.credentials.json", "acct-a")], no_log=True
+    )
 
     def fail(*a):
         raise OSError("read-only")

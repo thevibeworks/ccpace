@@ -32,18 +32,30 @@ async def capture(output):
         ("calendar-50-paper", (50, 24), "paper"),
         ("accounts-120", (120, 36), "spectrum"),
         ("accounts-80", (80, 24), "paper"),
+        ("accounts-50", (50, 24), "spectrum"),
+        ("fleet-120", (120, 30), "spectrum"),
+        ("fleet-80", (80, 24), "spectrum"),
         ("codex-120", (120, 36), "spectrum"),
     ]:
-        app = CalendarApp(DemoSource(), theme=theme)
+        app = CalendarApp(
+            DemoSource(
+                "fleet"
+                if name.startswith("fleet")
+                else "scoped"
+                if name.startswith("accounts")
+                else "mixed"
+            ),
+            theme=theme,
+        )
         async with app.run_test(size=size) as pilot:
             for _ in range(100):
                 await pilot.pause(0.05)
                 if app.snapshots and not app.loading:
                     break
             assert app.snapshots and not app.load_error
-            if not name.startswith("accounts"):
+            if not name.startswith(("accounts", "fleet")):
                 if name.startswith("codex"):
-                    app.query_one("#table").move_cursor(row=2)
+                    app.query_one("#live-accounts").move_cursor(row=2)
                     await pilot.pause()
                 app.action_view("calendar")
             await pilot.pause()

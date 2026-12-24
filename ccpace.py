@@ -1,31 +1,43 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["httpx[socks]", "textual>=8.2,<9"]
+# dependencies = ["certifi", "httpx[socks]", "textual>=8.2,<9"]
 # ///
-# Version: 0.10.0
+# Version: 0.11.0
 """
-ccpace - Claude and Codex usage calendars, account comparisons, and alerts.
-Interactive terminals open Accounts or Calendar; --once and --json print
-one provider-aware snapshot. Usage comes from provider OAuth endpoints.
+ccpace - Claude and Codex usage bars, calendars, and alerts.
+Bare ccpace (or --once) prints every account as bars and exits; --watch
+keeps the bars live. --calendar and --accounts open the interactive calendar.
+Claude usage comes from what Claude Code already has on this machine: ccpace
+makes no request to Anthropic and uses no Claude token. Codex and Sub2API
+usage come from their own endpoints.
 
-Codex auth files are read-only. Claude credentials retain their existing
-OAuth refresh behavior. Neither provider's agents or reset credits are controlled.
+Auth files are never written. Only a confirmed Sub2API action can spend a
+banked reset.
 
 examples:
-  %(prog)s --demo                synthetic account overview, no auth needed
-  %(prog)s --once                one snapshot, all discovered providers
+  %(prog)s                       one glance: every account as bars
+  %(prog)s --watch               live bars; r=refresh q=quit
+  %(prog)s --calendar            interactive calendar
+  %(prog)s --accounts            interactive accounts overview
+  %(prog)s --provider sub2api --accounts   managed Codex accounts only
+  %(prog)s --sub2api --accounts  include managed Codex accounts alongside local accounts
+  %(prog)s --demo                the glance with synthetic accounts, no auth needed
+  %(prog)s --calendar --demo     the calendar with synthetic accounts
   %(prog)s --json                structured provider-aware output
   %(prog)s --provider codex --codex-file ~/.codex/auth.work.json
-  %(prog)s                       accounts and calendar in an interactive terminal
-  %(prog)s --watch               alias for the calendar
+  %(prog)s --refresh             have Claude Code take a fresh reading first
   %(prog)s --raw                 legacy Claude-only usage JSON
   %(prog)s -f ~/.claude/.credentials*.json --watch
-  %(prog)s --watch --threshold 90 --interval 300
+  %(prog)s --watch --threshold 90
   %(prog)s --watch --ntfy https://ntfy.sh/mytopic
   %(prog)s --watch --bark https://api.day.app/YOURKEY
   BARK_KEY=... %(prog)s --watch --bark   # bark CLI env (BARK_SERVER/GROUP/ICON)
   CCPACE_TZ=America/New_York,Asia/Tokyo %(prog)s
+
+Bars: █ usage and time both passed, ▓ usage ahead of time (hot), ▒ time
+ahead of usage (headroom), ░ untouched. The row under 7d is the week's
+ledger, one cell per 5h slot; DESIGN.md has the full grammar.
 
 Calendar clock ticks are local wall time, independent of quota windows.
 Blank cells have no measured or forecast value; 0.0 is measured zero.
@@ -46,8 +58,9 @@ notifications: system notify is automatic; add channels with flags/env.
 from __future__ import annotations
 
 import argparse
-import asyncio
+import functools
 import glob as globlib
+import hashlib
 import json
 import logging
 import os
@@ -57,21 +70,22 @@ import re
 import select
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import termios
+import textwrap
+import time
 import tty
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
+import certifi
 import httpx
 
-__version__ = "0.10.0"
-CLI_VERSION = "2.1.234"
-CLIENT_PLATFORM = "claude_code_cli"  # anthropic-client-platform for entrypoint=cli
-API_VERSION = "2023-06-01"
+__version__ = "0.11.0"
 PROG = "ccpace"
 LOGGER = logging.getLogger(PROG)
 
@@ -81,27 +95,21 @@ EXIT_USAGE = 2
 EXIT_CONFIG = 5
 EXIT_INTERRUPT = 130
 
-OAUTH_BETA = "oauth-2025-04-20"
-USER_AGENT_CLI = f"claude-cli/{CLI_VERSION} (external, cli)"
-# the CLI's oauth client (token exchange, profile) is plain axios
-USER_AGENT_AXIOS = "axios/1.15.2"
-
-
 DEFAULT_WATCH_INTERVAL = 60 * 15
 MIN_WATCH_INTERVAL = 60
 WATCH_JITTER_FRAC = 0.10
 DEFAULT_WATCH_THRESHOLD = 80
 WAIT_MODE_CHECK_INTERVAL = 60
-# on fetch errors with nothing to show: doubling local backoff from this
-# floor, never longer than the poll interval (the CLI itself never sits out
-# a Retry-After; neither does a 15-min poller — the next tick is the retry)
-BACKOFF_BASE_SEC = 60
-PROFILE_TTL_SEC = 24 * 3600
-PROFILE_RETRY_SEC = 600  # watch mode retries a MISSING profile this often
+# How often the live views read what Claude Code left on disk. Local files, so
+# the only cost is parsing the day's log again.
+LOCAL_READ_SEC = 60
+AGE_MARK_SEC = 1800  # past this a reading says how old it is
+# Each number has its own clock: per-model limits move only when someone runs
+# /usage, and whole sessions report no 5h. Past this, no advice is built by
+# comparing one with the live 7d (the statusline's rule too).
+ADVICE_MAX_AGE_SEC = 3600
+NO_READING = "no usage recorded yet: run /usage in Claude Code, or ccpace --refresh"
 RESET_POLL_GRACE = 5  # seconds past a window reset before the boundary re-poll fires
-# a prepaid balance only moves on a purchase (spend shows in the usage
-# payload's extra_usage); statusline keeps its 5-min TTL, ccpace piggybacks
-CREDITS_TTL_SEC = 3600
 FORECAST_REBUILD_SEC = 3600
 # forecast.cache is a SHARED derived cache in statusline's store, and the
 # schema is the version of the MODEL, not of the file (see
@@ -174,8 +182,23 @@ WEEK_STRIP_MIN_COLS = 78
 # bar column offset: tag(5) + space + util(3) + "% " = 11
 ROW_BAR_INDENT = 11
 
-HTTP_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
-HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+@functools.cache
+def tls_context() -> ssl.SSLContext:
+    """The one TLS context every request uses, Claude and Codex alike.
+
+    TLS client mode verifies the certificate chain and hostname. It leaves
+    out VERIFY_X509_STRICT, which Python 3.13+ default contexts add and which
+    rejects CLI proxy CAs whose roots predate the extra extension checks;
+    the trust store is the explicitly configured one when there is one.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(
+        cafile=os.getenv("SSL_CERT_FILE") or certifi.where(),
+        capath=os.getenv("SSL_CERT_DIR"),
+    )
+    if extra := os.getenv("NODE_EXTRA_CA_CERTS"):
+        context.load_verify_locations(cafile=extra)
+    return context
 
 MACOS_ALERT_SOUND = "Submarine"
 RESET = "\033[0m"
@@ -312,96 +335,81 @@ def setup_logging(quiet: bool, verbose: int) -> None:
         logging.getLogger("httpcore").setLevel(logging.DEBUG)
 
 
-def log_http(label: str, data: dict, trace: bool = False) -> None:
-    """Log HTTP request/response when trace enabled."""
-    if not trace:
-        return
-    LOGGER.debug("%s: %s", label, json.dumps(data))
+# --- Claude accounts: what Claude Code already knows ---
+#
+# ccpace makes no request to Anthropic and uses no token. Claude Code hears the
+# account's usage with every response, and leaves it where ccpace can read it:
+#
+#   the shared store   usage.cache, written by claude-code-statusline from the
+#                      `rate_limits` Claude Code hands it: 5h and 7d, live
+#   .claude.json       `cachedUsageUtilization`, the whole reading Claude Code
+#                      took the last time someone ran /usage: per-model weekly
+#                      limits and extra usage as well
+#
+# `--refresh` is the last resort: it runs Claude Code's own /usage, so Claude
+# Code makes the request, as itself, with its own login, backoff and locks.
+#
+# Up to 0.10 ccpace called the usage, profile and credits endpoints with Claude
+# Code's token, and refreshed that token itself. Do not bring either back. The
+# refresh token rotates: a second refresher that loses the race, or whose write
+# is lost, leaves Claude Code holding a spent one, and Claude Code answers that
+# by signing the user out.
 
-# --- credentials ---
 
-def get_token_from_keychain() -> str | None:
-    """Extract OAuth token from macOS Keychain (service: Claude Code-credentials)."""
-    if get_os() != "darwin":
-        return None
+class ClaudeLogin(NamedTuple):
+    """A Claude credentials file and the account it belongs to. `uuid` is ""
+    when the file does not say. Never a token."""
 
+    path: Path
+    uuid: str
+
+
+def claude_config_dir() -> Path:
+    return Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+
+
+def claude_state() -> dict[str, Any]:
+    """The two keys ccpace reads from Claude Code's state file: who is signed
+    in, and its last full usage reading. {} when the file is missing or half
+    written (Claude Code writes it in place on some mounts)."""
+    config_dir = os.getenv("CLAUDE_CONFIG_DIR")
+    path = claude_config_dir() / ".claude.json" if config_dir else Path.home() / ".claude.json"
     try:
-        import getpass
-        user = getpass.getuser()
-        service = "Claude Code-credentials"
-
-        # security find-generic-password -a $USER -s "Claude Code-credentials" -w
-        result = subprocess.run(
-            ["security", "find-generic-password", "-a", user, "-s", service, "-w"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            LOGGER.debug("keychain lookup failed: %s", result.stderr.strip())
-            return None
-
-        kc_data = result.stdout.strip()
-        if not kc_data:
-            return None
-
-        # Try parsing as JSON first (full credentials object)
-        try:
-            data = json.loads(kc_data)
-            token = data.get("claudeAiOauth", {}).get("accessToken") or data.get("access_token")
-            if token:
-                LOGGER.debug("token loaded from keychain JSON (%d chars)", len(token))
-                return token
-        except json.JSONDecodeError:
-            # Not JSON - might be plain token string
-            if kc_data.startswith("sk-ant-"):
-                LOGGER.debug("token loaded from keychain plain text (%d chars)", len(kc_data))
-                return kc_data
-            LOGGER.debug("keychain data format unknown (not JSON, not token)")
-            return None
-
-    except (OSError, subprocess.SubprocessError) as e:
-        LOGGER.debug("keychain access failed: %s", e)
-        return None
+        data = json.loads(path.read_text())
+        return {
+            key: data[key]
+            for key in ("oauthAccount", "cachedUsageUtilization")
+            if isinstance(data.get(key), dict)
+        }
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def discover_credential_files() -> list[Path]:
-    """Find all credential files in ~/.claude/."""
-    claude_dir = Path.home() / ".claude"
-    if not claude_dir.exists():
-        return []
-
-    files = sorted(claude_dir.glob(".credentials*.json"))
-    return files
+    """Use the active Claude credentials only; named accounts are opt-in."""
+    path = claude_config_dir() / ".credentials.json"
+    return [path] if path.is_file() else []
 
 
-def get_token_from_file(cred_file: Path) -> str | None:
-    """Extract OAuth token from credentials file."""
-    if not cred_file.exists():
-        LOGGER.debug("credential file not found: %s", cred_file)
-        return None
-
+def read_claude_login(cred_file: Path) -> ClaudeLogin | None:
+    """Whose credentials file this is. None when it holds no Claude login."""
     try:
-        data = json.loads(cred_file.read_text())
-        token = data.get("claudeAiOauth", {}).get("accessToken")
-        if token:
-            LOGGER.debug("token loaded from %s", cred_file)
-            return token
-    except (json.JSONDecodeError, OSError) as e:
-        LOGGER.debug("failed to parse %s: %s", cred_file, e)
-
-    return None
+        oauth = json.loads(cred_file.read_text()).get("claudeAiOauth")
+    except (OSError, ValueError, AttributeError) as e:
+        LOGGER.debug("cannot read %s (%s)", cred_file, type(e).__name__)
+        return None
+    if not isinstance(oauth, dict):
+        return None
+    uuid = oauth.get("accountUuid")
+    return ClaudeLogin(cred_file, uuid if isinstance(uuid, str) else "")
 
 
 def read_credential_meta(cred_file: Path) -> dict[str, str]:
-    """The identity the CLI persists next to the token: subscriptionType
+    """The plan the CLI persists next to the token: subscriptionType
     ("max"/"pro"/...) and rateLimitTier ("default_claude_max_20x", ...).
 
-    Claude Code writes both from the profile at login and refreshes them
-    itself, so this is a zero-request source of the tier that is at least
-    as fresh as anything we could fetch. Empty dict when absent (older
-    files, setup-token credentials)."""
+    Claude Code keeps both current itself, so the tier chip follows an upgrade
+    at once. Empty dict when absent (older files, setup-token credentials)."""
     try:
         oauth = json.loads(cred_file.read_text()).get("claudeAiOauth") or {}
     except (json.JSONDecodeError, OSError):
@@ -416,11 +424,9 @@ def read_credential_meta(cred_file: Path) -> dict[str, str]:
 def profile_with_credential_tier(profile: dict | None, cred_file: Path) -> dict | None:
     """Overlay the credential file's tier onto a profile (or synthesize one).
 
-    profile.cache may be a day old; the credentials file is rewritten by the
-    CLI itself, so its rateLimitTier wins for the tier chip. With no
-    profile at all (fetch failed, throttled, offline) a minimal one is
-    synthesized so the account still renders with its tier — the org uuid
-    and subscription dates stay unknown until a real profile lands."""
+    The credentials file is rewritten by the CLI itself, so its rateLimitTier
+    wins for the tier chip. With no profile at all a minimal one is
+    synthesized so the account still renders with its tier."""
     meta = read_credential_meta(cred_file)
     if not meta:
         return profile
@@ -438,317 +444,485 @@ def profile_with_credential_tier(profile: dict | None, cred_file: Path) -> dict 
     return merged
 
 
-def get_all_credentials(
-    cred_patterns: list[Path] | None, explicit_file: bool
-) -> list[tuple[Path, str]]:
-    """Get all available credentials as (path, token) pairs."""
-    if explicit_file and cred_patterns:
-        cred_files = []
-        for pattern in cred_patterns:
-            pattern_str = str(pattern)
-            if "*" in pattern_str or "?" in pattern_str or "[" in pattern_str:
-                matches = sorted(Path(p) for p in globlib.glob(pattern_str))
-                if not matches:
-                    LOGGER.warning("no files match pattern: %s", pattern)
-                cred_files.extend(matches)
+def expand_auth_paths(patterns: list[Path]) -> list[Path]:
+    """Expand only explicitly supplied paths/globs, preserving order."""
+    paths = []
+    for pattern in patterns:
+        path = Path(pattern).expanduser()
+        if path.is_file() or not globlib.has_magic(str(path)):
+            paths.append(path)
+        else:
+            matches = sorted(Path(p) for p in globlib.glob(str(path)))
+            if not matches:
+                raise SystemExit(f"{PROG}: error: no files match pattern: {pattern}")
+            paths.extend(matches)
+    return list(dict.fromkeys(paths))
+
+
+def claude_logins(patterns: list[Path] | None, explicit: bool) -> list[ClaudeLogin]:
+    """The Claude accounts to show: the files named with -f, else the one
+    signed in here."""
+    if explicit and patterns:
+        logins = []
+        for path in expand_auth_paths(patterns):
+            if login := read_claude_login(path):
+                logins.append(login)
             else:
-                cred_files.append(pattern)
+                LOGGER.warning("no Claude login in %s", path)
+        if not logins:
+            raise SystemExit(f"{PROG}: error: no Claude login in the selected files")
+        return logins
 
-        if not cred_files:
-            raise SystemExit(f"{PROG}: error: no credential files found")
-
-        results = []
-        for cf in cred_files:
-            refreshed_token = refresh_token_if_needed(cf)
-
-            token = refreshed_token or get_token_from_file(cf)
-            if token:
-                results.append((cf, token))
-            else:
-                LOGGER.warning("no token in %s", cf)
-
-        if not results:
-            raise SystemExit(f"{PROG}: error: no valid tokens found")
-
-        return results
-
-    env_token = os.getenv("CLAUDE_CODE_OAUTH_TOKEN")
-    if env_token:
-        return [(Path("env:CLAUDE_CODE_OAUTH_TOKEN"), env_token)]
-
-    # Try credential files first (preferred - can be auto-refreshed)
-    cred_files = discover_credential_files()
-
-    results = []
-    for cf in cred_files:
-        refreshed_token = refresh_token_if_needed(cf)
-
-        token = refreshed_token or get_token_from_file(cf)
-        if token:
-            results.append((cf, token))
-
-    if results:
-        return results
-
-    # Fallback to macOS Keychain (cannot be auto-refreshed)
-    keychain_token = get_token_from_keychain()
-    if keychain_token:
-        LOGGER.warning("using keychain token (cannot auto-refresh, may be expired)")
-        return [(Path("keychain:Claude Code-credentials"), keychain_token)]
-
+    # .claude.json names the login only where one home holds one account. A tag
+    # means others share it, and then only the credentials or the store may say.
+    named = "" if env_account_tag() else (claude_state().get("oauthAccount") or {}).get("accountUuid")
+    for path in discover_credential_files():
+        if login := read_claude_login(path):
+            return [login if login.uuid else ClaudeLogin(path, named if isinstance(named, str) else "")]
+    # No credentials file: macOS keeps the login in the Keychain (which ccpace
+    # does not open), and a setup token leaves none. Claude Code's state file
+    # and the store still say whose usage this is.
+    default = claude_config_dir() / ".credentials.json"
+    if isinstance(named, str) and named:
+        return [ClaudeLogin(default, named)]
+    if (account_dir("") / "usage.cache").is_file():
+        return [ClaudeLogin(default, "")]
     raise SystemExit(
-        f"{PROG}: error: no OAuth token found\n"
-        f"Log in with Claude Code first (claude login), or set CLAUDE_CODE_OAUTH_TOKEN"
+        f"{PROG}: error: no Claude account found\nSign in with Claude Code first (claude login)"
     )
 
 
-# --- token refresh ---
+def claude_profile(login: ClaudeLogin, state: dict[str, Any], *, save: bool = True) -> dict | None:
+    """Who the account is, in the shape /api/oauth/profile used to give (the
+    history partition, the tier chip and the subscription dates read it).
 
-OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
-OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-OAUTH_REFRESH_SCOPES = "user:profile user:inference user:sessions:claude_code user:mcp_servers"
-REFRESH_THRESHOLD_SECONDS = 5 * 60
-
-
-def is_token_expired_or_soon(
-    expires_at_ms: int | None, threshold_sec: int = REFRESH_THRESHOLD_SECONDS
-) -> bool:
-    """Check if token is expired or will expire soon."""
-    if not expires_at_ms:
-        return False
-
-    expires_at = datetime.fromtimestamp(expires_at_ms / 1000, tz=timezone.utc)
-    now = datetime.now(timezone.utc)
-    remaining = (expires_at - now).total_seconds()
-
-    return remaining < threshold_sec
-
-
-def refresh_oauth_token(refresh_token: str) -> dict[str, Any] | None:
-    """Refresh OAuth token using refresh_token grant."""
+    oauthAccount in the state file is believed only when it names this login:
+    a runner can mount one account's credentials over a shared home."""
+    alias = get_alias_from_label(str(login.path))
+    path = account_dir(alias) / "profile.cache"
     try:
-        resp = httpx.post(
-            OAUTH_TOKEN_URL,
-            json={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": OAUTH_CLIENT_ID,
-                "scope": OAUTH_REFRESH_SCOPES,
+        old = json.loads(path.read_text())
+        known = (old.get("account") or {}).get("uuid") or ""
+        old = old if isinstance(old.get("organization") or {}, dict) else None
+    except (OSError, ValueError, AttributeError):
+        old, known = None, ""
+    # A directory's name for its account is good for the login that lives there,
+    # not for any file that happens to be called .credentials.json.
+    uuid = login.uuid or (known if alias or is_live(login) else "")
+    profile = old if old and known == uuid else None
+    who = state.get("oauthAccount") or {}
+    if uuid and who.get("accountUuid") == uuid:
+        fields = {
+            "account": {
+                "uuid": uuid,
+                "email": who.get("emailAddress"),
+                "full_name": who.get("fullName"),
+                "display_name": who.get("displayName"),
+                "has_claude_max": who.get("organizationType") == "claude_max",
+                "has_claude_pro": who.get("organizationType") == "claude_pro",
             },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-
-        LOGGER.debug("token refreshed")
-        return {
-            "access_token": data.get("access_token"),
-            "refresh_token": data.get("refresh_token"),
-            "expires_in": data.get("expires_in"),
+            "organization": {
+                "uuid": who.get("organizationUuid"),
+                "name": who.get("organizationName"),
+                "organization_type": who.get("organizationType"),
+                "billing_type": who.get("billingType"),
+                "seat_tier": who.get("seatTier"),
+                "rate_limit_tier": who.get("userRateLimitTier")
+                or who.get("organizationRateLimitTier"),
+                "has_extra_usage_enabled": who.get("hasExtraUsageEnabled"),
+                "subscription_created_at": who.get("subscriptionCreatedAt"),
+                "claude_code_trial_ends_at": who.get("claudeCodeTrialEndsAt"),
+            },
         }
-    except httpx.HTTPError as e:
-        LOGGER.warning("token refresh failed: %s", e)
-        return None
+        profile = json.loads(json.dumps(profile or {}))
+        for section, values in fields.items():
+            profile[section] = (profile.get(section) or {}) | {
+                k: v for k, v in values.items() if v is not None
+            }
+    elif uuid and not profile:
+        profile = {"account": {"uuid": uuid}, "organization": {}}
+    profile = profile_with_credential_tier(profile, login.path)
+    if save and uuid and profile and profile != old and may_write(login, uuid):
+        if known and known != uuid:
+            disown_account_dir(path.parent, uuid)
+        write_store_json(path, profile)
+    return profile
 
 
-def update_credentials_file(
-    cred_file: Path,
-    new_access_token: str,
-    new_refresh_token: str | None,
-    expires_in: int | None,
-) -> bool:
-    """Update credentials file with new tokens."""
-    if not cred_file.exists():
-        LOGGER.debug("credentials file not found: %s", cred_file)
+def is_live(login: ClaudeLogin) -> bool:
+    """Is this the login Claude Code itself uses here?"""
+    live = claude_config_dir() / ".credentials.json"
+    return login.path == live or login.path.expanduser().resolve() == live.resolve()
+
+
+def may_write(login: ClaudeLogin, uuid: str) -> bool:
+    """May this login's caches go in the store directory its file name maps to?
+
+    Names collide: every `.credentials.json`, wherever it lies, maps to the
+    store root. Only the live login takes a directory over from another. The
+    rest write where the directory is already theirs or, for a file with a name
+    of its own, nobody's; elsewhere they only look."""
+    if not uuid:
         return False
-
-    try:
-        data = json.loads(cred_file.read_text())
-
-        if "claudeAiOauth" not in data:
-            LOGGER.debug("no claudeAiOauth in %s", cred_file)
-            return False
-
-        data["claudeAiOauth"]["accessToken"] = new_access_token
-
-        if new_refresh_token:
-            data["claudeAiOauth"]["refreshToken"] = new_refresh_token
-
-        if expires_in:
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-            data["claudeAiOauth"]["expiresAt"] = now_ms + (expires_in * 1000)
-
-        cred_file.write_text(json.dumps(data, indent=2))
-        LOGGER.info("credentials updated: %s", cred_file)
+    if is_live(login):
         return True
+    alias = get_alias_from_label(str(login.path))
+    owners = dir_owners(account_dir(alias))
+    return owners == {uuid} or (bool(alias) and not owners)
 
-    except (json.JSONDecodeError, OSError) as e:
-        LOGGER.warning("failed to update %s: %s", cred_file, e)
-        return False
 
-
-def refresh_token_if_needed(cred_file: Path, force: bool = False) -> str | None:
-    """Check and refresh token if expired or expiring soon. Returns new token or None."""
-    if not cred_file.exists():
-        return None
-
+def dir_owners(directory: Path) -> set[str]:
+    """The accounts a store directory's caches name: one, once settled."""
+    owners = {(read_store_usage(directory / "usage.cache") or {}).get("account_uuid")}
     try:
-        data = json.loads(cred_file.read_text())
-        oauth = data.get("claudeAiOauth", {})
-
-        expires_at = oauth.get("expiresAt")
-        refresh_token = oauth.get("refreshToken")
-
-        if not refresh_token:
-            LOGGER.debug("no refresh token available")
-            return None
-
-        if not force and not is_token_expired_or_soon(expires_at):
-            return None
-
-        LOGGER.info("refreshing token...")
-
-        refresh_result = refresh_oauth_token(refresh_token)
-        if not refresh_result:
-            return None
-
-        new_access = refresh_result.get("access_token")
-        new_refresh = refresh_result.get("refresh_token")
-        expires_in = refresh_result.get("expires_in")
-
-        if not new_access:
-            LOGGER.warning("no access_token in refresh response")
-            return None
-
-        if update_credentials_file(cred_file, new_access, new_refresh, expires_in):
-            return new_access
-
-        return None
-
-    except (json.JSONDecodeError, OSError) as e:
-        LOGGER.debug("failed to check token expiry: %s", e)
-        return None
-
-# --- info methods ---
-
-def oauth_headers(token: str) -> dict[str, str]:
-    """Headers for the claude-cli client path (usage, client_data, settings).
-
-    Matches the v2.1.234 axios `fs` client default-auth header set: the CLI
-    call site for /api/oauth/usage sends only Content-Type, and the wrapper
-    injects Authorization + anthropic-beta: oauth-2025-04-20 + the
-    `claude-cli/<ver> (external, cli)` User-Agent.
-    """
-    return {
-        "Accept": "application/json, text/plain, */*",
-        "anthropic-beta": OAUTH_BETA,
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT_CLI,
-    }
+        owners.add((json.loads((directory / "profile.cache").read_text()).get("account") or {}).get("uuid"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {owner for owner in owners if isinstance(owner, str) and owner}
 
 
-def teleport_headers(token: str, org_uuid: str) -> dict[str, str]:
-    """Headers for teleport-org calls (prepaid/credits, org billing).
-
-    Traced from v2.1.234 `auth: "teleport-org"`: Authorization + Content-Type
-    + anthropic-version + anthropic-client-platform + x-organization-uuid, and
-    NO anthropic-beta. The auth layer also substitutes the real org UUID for
-    the literal `:orgUUID` in the path (we interpolate at the call site).
-    """
-    return {
-        "Accept": "application/json, text/plain, */*",
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "anthropic-version": API_VERSION,
-        "anthropic-client-platform": CLIENT_PLATFORM,
-        "x-organization-uuid": org_uuid,
-        "User-Agent": USER_AGENT_CLI,
-    }
-
-
-def axios_headers(
-    token: str, content_type: bool = False, no_cache: bool = False
-) -> dict[str, str]:
-    """Headers for the CLI's axios oauth client (profile, roles): no beta.
-
-    As traced from claude-cli 2.1.234: profile sends
-    content-type + cache-control, roles sends neither.
-    """
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Authorization": f"Bearer {token}",
-        "User-Agent": USER_AGENT_AXIOS,
-    }
-    if no_cache:
-        headers["Cache-Control"] = "no-cache"
-    if content_type:
-        headers["Content-Type"] = "application/json"
-    return headers
-
-
-def info_hello() -> int:
-    """Health check (no auth required): both hellos the CLI sends at startup."""
-    urls = [
-        "https://platform.claude.com/v1/oauth/hello",
-        "https://api.anthropic.com/api/hello",
-    ]
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "User-Agent": USER_AGENT_CLI,
-    }
-    results = {}
-    exit_code = EXIT_OK
-    for url in urls:
+def disown_account_dir(directory: Path, uuid: str) -> None:
+    """Another login lives here now: drop what the last one left that would be
+    read as this one's. All of it is rebuilt; usage.jsonl rows name their owner
+    and stay."""
+    names = ["forecast.cache", "week.cache", "seven_seen", "stdin_seen"]
+    if (read_store_usage(directory / "usage.cache") or {}).get("account_uuid") != uuid:
+        names.append("usage.cache")
+    for name in names:
         try:
-            resp = httpx.get(url, headers=headers, timeout=30)
-            resp.raise_for_status()
-            results[url] = resp.json()
-        except httpx.HTTPError as e:
-            LOGGER.error("health check failed: %s: %s", url, e)
-            exit_code = EXIT_RUNTIME
-    if results:
-        print(json.dumps(results, indent=2))
-    return exit_code
+            (directory / name).unlink(missing_ok=True)
+        except OSError as e:
+            LOGGER.debug("%s: %s", name, e)
 
 
-def info_profile(credentials: list[tuple[Path, str]]) -> int:
-    """Show user profile for all accounts."""
-    results = {} if len(credentials) > 1 else None
-    exit_code = EXIT_OK
+def write_store_json(path: Path, value: dict) -> None:
+    """tmp + rename: the statusline reads these files at any moment."""
+    # pids repeat across the containers that share the store
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{random.randrange(1 << 30)}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(json.dumps(value, separators=(",", ":")))
+        tmp.replace(path)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        LOGGER.debug("%s write failed: %s", path.name, e)
 
-    for cred_path, token in credentials:
-        try:
-            resp = httpx.get(
-                "https://api.anthropic.com/api/oauth/profile",
-                headers=axios_headers(token, content_type=True, no_cache=True),
-                timeout=30,
-            )
-            resp.raise_for_status()
-            data = resp.json()
 
-            if results is not None:
-                results[str(cred_path)] = data
-            else:
-                print(json.dumps(data, indent=2))
+def read_store_usage(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not (at := epoch(data.get("fetched_at"))):
+        return None
+    clean = clean_usage(data) | {"fetched_at": at}
+    for key in ("five_at", "seven_at", "detail_at"):
+        clean.pop(key, None)
+        if key in data:
+            clean[key] = epoch(data[key])
+    return clean
 
-        except httpx.HTTPStatusError as e:
-            label = str(cred_path)
-            status = e.response.status_code
-            LOGGER.error("%s: request failed (%d)", label, status)
+
+def epoch(value: Any) -> int:
+    """A stored time, or 0 for anything arithmetic would choke on."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value) if 0 < value < 253402214400 else 0
+
+
+def clean_usage(data: dict) -> dict:
+    """The sections every view does arithmetic on, with a wrong type read as
+    "not reported". The store is shared and Claude Code's record undocumented:
+    neither may take a view down."""
+
+    def number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e6
+
+    def reset(row: dict) -> dict:
+        dt = parse_reset_dt(row["resets_at"]) if isinstance(row.get("resets_at"), str) else None
+        return row if dt and dt.tzinfo else row | {"resets_at": None}
+
+    data = dict(data)
+    for key in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"):
+        section = data.get(key)
+        if section is None:
+            continue  # null and absent mean different things: keep which
+        if isinstance(section, dict) and number(section.get("utilization")):
+            data[key] = reset(section)
+        else:
+            del data[key]
+    for key in ("extra_usage", "spend", "cedar_ember"):
+        if not isinstance(data.get(key) or {}, dict):
+            del data[key]
+    if "limits" in data:
+        rows = data["limits"] if isinstance(data["limits"], list) else []
+        data["limits"] = [
+            reset(row)
+            for row in rows
+            if isinstance(row, dict)
+            and number(row.get("percent"))
+            and isinstance(row.get("scope") or {}, dict)
+            and isinstance((row.get("scope") or {}).get("model") or {}, dict)
+        ]
+    return data
+
+
+OBSERVED_KEYS = {"session": "five_at", "weekly_all": "seven_at"}
+
+
+def observed_at(data: dict, limit: str) -> int:
+    """When this limit's number was read: each has its own clock. `limit` is a
+    `limits[].kind`. 0 when nothing dates it apart from the reading."""
+    return epoch(data.get(OBSERVED_KEYS.get(limit, "detail_at")))
+
+
+def row_age(data: dict, limit: str, now: datetime) -> int:
+    """How old one row is, when that is worth a mark the block's own badge does
+    not already make; else 0."""
+    at = observed_at(data, limit)
+    age = int(now.timestamp() - at) if at else 0
+    block = (data.get("_stale") or {}).get("age", 0)
+    return age if age >= AGE_MARK_SEC and age > block + 60 else 0
+
+
+def advisable(data: dict, now: datetime) -> dict:
+    """The reading minus the numbers too old to reason from. At 100 an old
+    number is still a wall. The 7d stays: it is the reading."""
+
+    def aged(limit: str) -> bool:
+        at = observed_at(data, limit)
+        return bool(at) and now.timestamp() - at > ADVICE_MAX_AGE_SEC
+
+    data = dict(data)
+    five = data.get("five_hour")
+    if five and aged("session") and (five.get("utilization") or 0) < 100:
+        data["five_hour"] = {"utilization": 0, "resets_at": None}
+    if data.get("limits") and aged("weekly_scoped"):
+        data["limits"] = [
+            row for row in data["limits"] if not row.get("scope") or row["percent"] >= 100
+        ]
+    return data
+
+
+def store_usage(alias: str, uuid: str) -> dict | None:
+    """The newest usage.cache for this account.
+
+    Where a reading landed depends on which session heard it (an untagged host
+    writes the root, a tagged container accounts/<tag>/), so with a uuid every
+    directory of the store is searched for it. A cache that names another
+    account is never shown, whatever directory it sits in."""
+    own = account_dir(alias)
+    dirs = [own]
+    if uuid:
+        dirs += sorted({p.parent for p in all_store_paths()} - {own})
+    found = []
+    for directory in dirs:
+        data = read_store_usage(directory / "usage.cache")
+        if not data:
+            continue
+        owner = data.get("account_uuid")
+        if uuid and not owner:  # written before v3 of the contract
             try:
-                LOGGER.error("%s: %s", label, e.response.text)
-            except Exception:
-                pass
-            exit_code = EXIT_RUNTIME
-        except httpx.HTTPError as e:
-            LOGGER.error("%s: %s: %s", str(cred_path), type(e).__name__, e)
-            exit_code = EXIT_RUNTIME
+                profile = json.loads((directory / "profile.cache").read_text())
+                owner = (profile.get("account") or {}).get("uuid")
+            except (OSError, ValueError, AttributeError):
+                owner = None
+        if directory == own and (not uuid or not owner or owner == uuid):
+            found.append(data)
+        elif directory != own and owner == uuid:
+            found.append(data)
+    return max(found, key=lambda d: d["fetched_at"], default=None)
 
-    if results:
-        print(json.dumps(results, indent=2))
 
-    return exit_code
+def adopt_claude_reading(
+    login: ClaudeLogin,
+    state: dict[str, Any],
+    current: dict | None,
+    profile: dict | None,
+    log_dir: Path | None = None,
+    save: bool = True,
+) -> dict | None:
+    """Claude Code's own full reading, merged over the store's when newer.
+
+    The statusline's rule exactly (docs/api/state-dir.md there): each window
+    keeps whichever observation is later, everything else has only this source
+    and is dated `detail_at`. One reading is one record, dated when it was taken."""
+    record = state.get("cachedUsageUtilization") or {}
+    usage = record.get("utilization")
+    uuid = login.uuid or ((profile or {}).get("account") or {}).get("uuid")
+    if not uuid or record.get("accountUuid") != uuid or not isinstance(usage, dict):
+        return current
+    usage = clean_usage(usage)
+    ms = record.get("fetchedAtMs")
+    at = epoch(ms / 1000 if isinstance(ms, (int, float)) else 0)
+    current = current or {}
+    seen = current.get("fetched_at", 0)
+    detail = current.get("detail_at", seen if current.get("limits") else 0)
+    if at <= detail or at > time.time() + 300:
+        return current or None
+    merged = {**usage, "detail_at": at, "account_uuid": uuid}
+    for key, clock in (("five_hour", "five_at"), ("seven_day", "seven_at")):
+        was = current.get(clock, seen)
+        if at < was and key in current:
+            merged |= {key: current[key], clock: was}
+        else:
+            merged[clock] = at  # `key` as the reading has it; absent stays absent
+    if at >= seen:
+        merged |= {"fetched_at": at, "source": "claude-code"}
+    else:
+        merged |= {"fetched_at": seen, "source": current.get("source")}
+    merged["limits"] = match_limits(usage.get("limits"), merged)
+    if save and may_write(login, uuid):
+        alias = get_alias_from_label(str(login.path))
+        write_store_json(account_dir(alias) / "usage.cache", merged)
+        log_usage_jsonl(str(login.path), usage, at, log_dir, profile)
+    return merged
+
+
+def match_limits(limits: Any, usage: dict) -> list:
+    """`limits[]` with its 5h and 7d rows saying what five_hour and seven_day
+    say: readers use either."""
+    sections = {"session": usage.get("five_hour"), "weekly_all": usage.get("seven_day")}
+    rows = []
+    for row in limits if isinstance(limits, list) else []:
+        section = sections.get(row.get("kind")) if isinstance(row, dict) else None
+        if section and row.get("percent") != round(section.get("utilization") or 0):
+            row = {k: v for k, v in row.items() if k != "percent_precise"} | {
+                "percent": round(section.get("utilization") or 0),
+                "resets_at": section.get("resets_at"),
+            }
+        rows.append(row)
+    return rows
+
+
+def claude_usage(
+    login: ClaudeLogin,
+    state: dict[str, Any],
+    profile: dict | None = None,
+    log_dir: Path | None = None,
+    save: bool = True,
+) -> dict | None:
+    """The newest usage anyone on this machine has heard for the account, or
+    None. `_stale` carries its age once that is worth saying."""
+    alias = get_alias_from_label(str(login.path))
+    uuid = login.uuid or ((profile or {}).get("account") or {}).get("uuid") or ""
+    # a file that names no account may not answer for the store root's either
+    data = store_usage(alias, uuid) if uuid or alias or is_live(login) else None
+    data = adopt_claude_reading(login, state, data, profile, log_dir, save)
+    if not data:
+        return None
+    data = dict(data)
+    age = int(time.time() - data["fetched_at"])
+    if age >= AGE_MARK_SEC:
+        data["_stale"] = {"age": age, "code": "idle"}
+    return data
+
+
+def settled(data: dict, now: datetime) -> dict:
+    """The reading as of now: a window whose reset has passed is over, so it
+    reads empty rather than as its last number, and last week's per-model
+    limits are gone. Nothing polls, so nothing else would clear them."""
+
+    def over(value: Any) -> bool:
+        reset = parse_reset_dt(value) if isinstance(value, str) else None
+        return bool(reset and reset.tzinfo and reset <= now)
+
+    data = dict(data)
+    for key in ("five_hour", "seven_day"):
+        if isinstance(section := data.get(key), dict) and over(section.get("resets_at")):
+            data[key] = {"utilization": 0, "resets_at": None}
+    if isinstance(data.get("limits"), list):
+        data["limits"] = match_limits(
+            [
+                row
+                for row in data["limits"]
+                if isinstance(row, dict)
+                and (not row.get("scope") or not over(row.get("resets_at")))
+            ],
+            data,
+        )
+    return data
+
+
+# --- the last resort: Claude Code's own /usage ---
+
+# `claude -p "/usage"` answers from the usage screen with no model call: 0
+# turns, 0 tokens (measured on 2.1.357). An older CLI would send the text to
+# the model as a prompt, so those are refused.
+REFRESH_MIN_CLI = (2, 1, 273)
+REFRESH_EVERY_SEC = 300
+REFRESH_COMMAND = (
+    "-p", "/usage", "--output-format", "json", "--setting-sources", "",
+    "--strict-mcp-config", "--no-session-persistence", "--tools", "",
+    "--max-budget-usd", "0.01",
+)
+
+
+def claim_refresh(uuid: str) -> int:
+    """0 when this process may ask Claude Code now, else the seconds to wait.
+
+    One ask per account per REFRESH_EVERY_SEC, across every ccpace, container
+    and terminal that shares the store, whatever tag or file name the account
+    goes by there: the claim is keyed on its (hashed) uuid at the store root. The claim is made before the ask and
+    kept when it fails: a failing endpoint is the last thing to ask again."""
+    name = f"refresh-{hashlib.sha256(uuid.encode()).hexdigest()[:16]}"
+    stamp, lock = data_root() / f"{name}.stamp", data_root() / f"{name}.lock"
+    data_root().mkdir(parents=True, exist_ok=True)
+    try:
+        if time.time() - lock.stat().st_mtime > 30:  # its holder died
+            lock.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return REFRESH_EVERY_SEC
+    try:
+        try:
+            left = int(REFRESH_EVERY_SEC - (time.time() - float(stamp.read_text())))
+        except (OSError, ValueError):
+            left = 0
+        if 0 < left <= REFRESH_EVERY_SEC:
+            return left
+        stamp.write_text(f"{int(time.time())}\n")
+        return 0
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def refresh_through_claude(login: ClaudeLogin) -> str:
+    """Have Claude Code take a fresh reading. "" when it did, else why not."""
+    active = next((a for p in discover_credential_files() if (a := read_claude_login(p))), None)
+    active_uuid = active.uuid if active else (
+        (claude_state().get("oauthAccount") or {}).get("accountUuid") or ""
+    )
+    if not login.uuid or login.uuid != active_uuid:
+        return "Claude Code is signed in to another account here; run /usage where this one is"
+    claude = shutil.which("claude")
+    if not claude:
+        return "no claude on PATH"
+    try:
+        reported = subprocess.run(
+            [claude, "--version"], capture_output=True, text=True, timeout=10, check=False
+        ).stdout
+        match = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", reported)
+        if not match or tuple(map(int, match.groups())) < REFRESH_MIN_CLI:
+            return f"needs Claude Code {'.'.join(map(str, REFRESH_MIN_CLI))} or newer"
+        if left := claim_refresh(login.uuid):
+            return f"asked less than {REFRESH_EVERY_SEC // 60} min ago; again in {left}s"
+        before = (claude_state().get("cachedUsageUtilization") or {}).get("fetchedAtMs")
+        done = subprocess.run(
+            [claude, *REFRESH_COMMAND],
+            capture_output=True, text=True, timeout=60, check=False, cwd=data_root(),
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"claude did not answer ({type(e).__name__})"
+    after = (claude_state().get("cachedUsageUtilization") or {}).get("fetchedAtMs")
+    if done.returncode or after == before:
+        return "Claude Code returned no new reading"
+    return ""
+
 
 # --- usage monitoring ---
 
@@ -987,7 +1161,8 @@ class Sample(NamedTuple):
 
     `seven_reset` is 0.0 for rows that carried no 7d `resets_at` — the field
     is younger than the log. Everything that uses it treats 0.0 as "no
-    window key here" rather than as a window.
+    window key here" rather than as a window. `five_reset` is 0.0 for rows
+    of a plan with no 5h cap (`five_hour: null`).
     """
 
     ts: float
@@ -1024,13 +1199,22 @@ def load_usage_samples(
                         row = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(row, dict):
+                        continue  # parses, but is no row (statusline: `objects`)
                     body = row.get("usage") if isinstance(row.get("usage"), dict) else row
-                    five = body.get("five_hour") or {}
                     seven = body.get("seven_day") or {}
-                    reset = parse_reset_dt(five.get("resets_at"))
                     util = seven.get("utilization")
-                    if not reset or util is None:
+                    if util is None:
                         continue
+                    if body.get("five_hour") is None:
+                        # No 5h cap on this plan, or none reported: the row is keyed on its 7d
+                        # period's 5h grid (build_window_history, docs/data.md).
+                        five_reset = 0.0
+                    else:
+                        reset = parse_reset_dt((body.get("five_hour") or {}).get("resets_at"))
+                        if not reset:
+                            continue  # an idle 5h window echoes old numbers
+                        five_reset = reset.timestamp()
                     ts = row.get("timestamp")
                     if ts is None:
                         stamp = parse_reset_dt(row.get("ts"))
@@ -1046,7 +1230,7 @@ def load_usage_samples(
                     # identity that wobbles is not an identity.
                     seven_reset = parse_reset_dt(seven.get("resets_at"))
                     rows.append(Sample(
-                        float(ts), reset.timestamp(), float(util), uuid,
+                        float(ts), five_reset, float(util), uuid,
                         round(seven_reset.timestamp() / 60) * 60 if seven_reset else 0.0,
                     ))
             _SAMPLE_CACHE[path] = (st.st_mtime, st.st_size, rows)
@@ -1076,10 +1260,12 @@ def build_window_history(
 
     Slot i spans [period_start + i*5h, +5h). A 5h window instance is keyed
     by its reset time rounded to 5min (the API jitters it by microseconds,
-    and 05:59:59/06:00:00 are one window, not two). Cost is the 7d
-    utilization delta observed inside that window. Returns (costs, span),
-    where span is the store's own coverage — slots inside it with no
-    samples are genuinely idle, slots outside it are unknown.
+    and 05:59:59/06:00:00 are one window, not two). A plan with no 5h cap
+    has no such window; its samples are keyed on their own 7d period's 5h
+    grid instead (docs/data.md). Cost is the 7d utilization delta observed
+    inside that window. Returns (costs, span), where span is the store's
+    own coverage — slots inside it with no samples are genuinely idle,
+    slots outside it are unknown.
     """
     if not samples:
         return {}, None
@@ -1087,7 +1273,18 @@ def build_window_history(
 
     by_window: dict[float, list[float]] = {}
     for sample in samples:
-        key = round(sample.five_reset / 300) * 300
+        if sample.five_reset:
+            key = round(sample.five_reset / 300) * 300
+        else:
+            start = period_start
+            if sample.seven_reset:
+                start = round((sample.seven_reset - WINDOW_7D_SEC) / 300) * 300
+                if sample.ts >= sample.seven_reset:
+                    continue  # an echo of a period that already reset
+                if start != period_start:
+                    continue  # another period's grid, not this ledger (statusline: same rule)
+            index = int((sample.ts - start) // WINDOW_5H_SEC)
+            key = start + (index + 1) * WINDOW_5H_SEC
         by_window.setdefault(key, []).append(sample.util)
 
     costs: dict[int, float] = {}
@@ -1307,6 +1504,9 @@ def write_forecast_cache(alias: str, forecast: dict) -> None:
     compute.
     """
     path = account_dir(alias) / "forecast.cache"
+    owners = dir_owners(path.parent)
+    if owners and owners != {(forecast.get("corpus") or {}).get("uuid")}:
+        return  # another account's directory: a profile is one account's habits
     try:
         merged: dict = {}
         if path.is_file():
@@ -1321,9 +1521,7 @@ def write_forecast_cache(alias: str, forecast: dict) -> None:
                 merged = prev
         merged.update(forecast)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(merged, separators=(",", ":")))
-        tmp.replace(path)
+        write_store_json(path, merged)
     except (OSError, json.JSONDecodeError, ValueError):
         pass
 
@@ -1491,195 +1689,9 @@ def project_week(
     return min(100.0, entry["util"] + burned), dry
 
 
-# --- prepaid credits ---
-
-def fetch_prepaid_credits(token: str, org_uuid: str, alias: str) -> dict | None:
-    """Prepaid credit balance, 5-min TTL cache + retry-after backoff.
-
-    Same cache/err file contract as statusline (prepaid_credits.cache /
-    .err in the account dir) so the two tools share fetches instead of
-    doubling the API's load.
-    """
-    adir = account_dir(alias)
-    cache = adir / "prepaid_credits.cache"
-    err = adir / "prepaid_credits.err"
-    now_ts = datetime.now(timezone.utc).timestamp()
-
-    cached = None
-    try:
-        if cache.is_file():
-            cached = json.loads(cache.read_text())
-            if now_ts - cached.get("fetched_at", 0) < CREDITS_TTL_SEC:
-                return cached
-    except (OSError, json.JSONDecodeError):
-        cached = None
-    try:
-        if err.is_file() and now_ts < json.loads(err.read_text()).get("retry_at", 0):
-            return cached
-    except (OSError, json.JSONDecodeError):
-        pass
-
-    try:
-        resp = httpx.get(
-            f"https://api.anthropic.com/api/oauth/organizations/{org_uuid}/prepaid/credits",
-            headers=teleport_headers(token, org_uuid),
-            timeout=5,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        data["fetched_at"] = int(now_ts)
-        adir.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(data, separators=(",", ":")))
-        err.unlink(missing_ok=True)
-        return data
-    except httpx.HTTPStatusError as e:
-        retry_after = e.response.headers.get("retry-after")
-        backoff = int(retry_after) if (retry_after or "").isdigit() else 300
-        try:
-            adir.mkdir(parents=True, exist_ok=True)
-            err.write_text(json.dumps({"retry_at": int(now_ts + backoff)}))
-        except OSError:
-            pass
-        LOGGER.debug("prepaid credits fetch failed (%d)", e.response.status_code)
-        return cached
-    except httpx.HTTPError as e:
-        LOGGER.debug("prepaid credits fetch failed: %s", e)
-        return cached
-
-
-# --- shared fetch pool ---
-# statusline and ccpace observe the same account; whichever fetched last
-# serves both. usage.cache / profile.cache are statusline's shapes,
-# written atomically (tmp+rename) so either tool can read mid-write.
-
+# How long a provider response (Codex, Sub2API) is shared between processes
+# before a forced refresh asks again.
 SHARED_USAGE_FRESH_SEC = 60
-
-
-def read_shared_usage_cache(
-    alias: str, max_age: int | None = SHARED_USAGE_FRESH_SEC
-) -> dict | None:
-    """A fresh usage.cache is a fetch someone already made — use it.
-
-    `max_age=None` returns the cache at any age (the throttled fallback:
-    stale numbers with a badge beat a blank frame)."""
-    path = account_dir(alias) / "usage.cache"
-    try:
-        data = json.loads(path.read_text())
-        age = datetime.now(timezone.utc).timestamp() - data.get("fetched_at", 0)
-        if age >= 0 and (max_age is None or age <= max_age):
-            data["_from_shared_cache"] = True
-            data["_cache_age"] = int(age)
-            return data
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return None
-
-
-# Fetch failures are ccpace's own business, held in memory for the run:
-# {alias: {"at": epoch, "code": "429"|"000"|..., "retry_after": secs|None}}.
-# We deliberately do NOT write statusline's usage.err: a Retry-After of an
-# hour written there freezes every statusline render on the machine, and
-# an hour-long lockout is not how the CLI itself treats this endpoint (it
-# fetches when it needs to and shows an error if that fails). The last
-# usage.cache is what we show meanwhile, badged with its age and the reason.
-_FETCH_FAILURES: dict[str, dict[str, Any]] = {}
-
-
-def note_fetch_failure(alias: str, code: int | str, retry_after: str | None = None) -> None:
-    ra = None
-    if (retry_after or "").strip().isdigit():
-        ra = int(retry_after.strip())
-    _FETCH_FAILURES[alias] = {
-        "at": int(datetime.now(timezone.utc).timestamp()),
-        "code": str(code),
-        "retry_after": ra,
-    }
-
-
-def clear_fetch_failure(alias: str) -> None:
-    _FETCH_FAILURES.pop(alias, None)
-
-
-def last_fetch_failure(alias: str) -> dict[str, Any] | None:
-    return _FETCH_FAILURES.get(alias)
-
-
-def stale_usage(alias: str) -> dict | None:
-    """The last good usage.cache at any age, badged with why it is stale."""
-    data = read_shared_usage_cache(alias, max_age=None)
-    if not data:
-        return None
-    err = last_fetch_failure(alias) or {}
-    data["_stale"] = {"age": data.get("_cache_age", 0), "code": str(err.get("code") or "")}
-    return data
-
-
-def pooled_usage(alias: str) -> tuple[str, dict | None]:
-    """The pool's answer before any request goes out.
-
-    ("fresh", data)   someone fetched within SHARED_USAGE_FRESH_SEC — use it
-    ("fetch", None)   clear to hit the API
-    """
-    if data := read_shared_usage_cache(alias):
-        return "fresh", data
-    return "fetch", None
-
-
-def write_shared_usage_cache(alias: str, usage: dict) -> None:
-    """Publish our fetch so statusline's next render skips its own."""
-    path = account_dir(alias) / "usage.cache"
-    try:
-        payload = {k: v for k, v in usage.items() if not k.startswith("_")}
-        payload["fetched_at"] = int(datetime.now(timezone.utc).timestamp())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(payload, separators=(",", ":")))
-        tmp.replace(path)
-    except OSError as e:
-        LOGGER.debug("usage.cache write failed: %s", e)
-
-
-def read_shared_profile_cache(alias: str, max_age: int = PROFILE_TTL_SEC) -> dict | None:
-    """profile.cache is the raw profile; its mtime is the fetch time
-    (statusline's TTL rule — the file carries no fetched_at)."""
-    path = account_dir(alias) / "profile.cache"
-    try:
-        if datetime.now(timezone.utc).timestamp() - path.stat().st_mtime <= max_age:
-            return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return None
-
-
-def write_shared_profile_cache(alias: str, profile: dict) -> None:
-    path = account_dir(alias) / "profile.cache"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(profile, separators=(",", ":")))
-        tmp.replace(path)
-    except OSError as e:
-        LOGGER.debug("profile.cache write failed: %s", e)
-
-
-def attach_prepaid(
-    data: dict | None, profile: dict | None, token: str | None, label: str
-) -> None:
-    """Attach the prepaid balance to the usage payload for display.
-
-    Skipped when the usage payload already says the org never enabled
-    credits (`extra_usage.credits_ever_enabled` false): there is no balance
-    to show and the request is pure API load."""
-    if data is None:
-        return
-    extra = data.get("extra_usage") or {}
-    if extra.get("credits_ever_enabled") is False:
-        return
-    org_uuid = ((profile or {}).get("organization") or {}).get("uuid") or ""
-    if org_uuid and token:
-        credits = fetch_prepaid_credits(token, org_uuid, get_alias_from_label(label))
-        if credits:
-            data["_prepaid"] = credits
 
 
 # The strip's baseline: a window that ran and cost nothing. ▁ is the
@@ -1835,12 +1847,13 @@ def format_stale_badge(stale: dict) -> str:
     """`(stale 12m · !429)` — statusline's !badge vocabulary; the next
     attempt is the next poll, which the watch footer already counts down."""
     code = str(stale.get("code") or "")
+
     def short(secs: int) -> str:
         return f"{secs}s" if secs < 60 else format_duration(secs)
 
     if code == "idle":
-        # not a failure: nothing happened in Claude Code since these
-        # numbers, so nothing was asked — the age says how long
+        # not a failure: no Claude Code session has heard from the API since
+        # these numbers — the age says how long
         return f"(idle {short(int(stale.get('age', 0)))})"
     if code == "429":
         why = "!429"
@@ -1880,6 +1893,19 @@ def parse_reset_dt(value: str | None) -> datetime | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except (ValueError, AttributeError):
         return None
+
+
+def no_five_hour_cap(data: dict) -> bool:
+    """`five_hour: null` and no `session` limit: the plan has no 5h cap.
+    An idle 5h window is an object whose `resets_at` is null, not this."""
+    return (
+        "five_hour" in data
+        and data["five_hour"] is None
+        and not any(
+            isinstance(lim, dict) and lim.get("kind") == "session"
+            for lim in data.get("limits") or []
+        )
+    )
 
 
 def analyze_windows(data: dict, now: datetime) -> list[dict]:
@@ -2062,6 +2088,164 @@ def scoped_strand(windows: list[dict], seven: dict) -> tuple[str, int, int] | No
     return pick["name"], round((100 - account) * scope / account), 100 - scope
 
 
+# --- limit-reset grants (payload section `cedar_ember`) ---
+#
+# claude.ai gives out limit resets as grants with an end date: "Free limit
+# reset", model-launch resets. Each one clears the windows named in `clears`,
+# `resets_left` times. When a grant ends, it is gone, used or not. ccpace only
+# READS grants. Redeeming one is a click on claude.ai/settings/usage, and
+# nothing in this file makes that call.
+#
+# `clears` names payload sections: `five_hour` is the 5h window and
+# `seven_day` is the account's weekly pool. `seven_day_overage_included`
+# matched the model-scoped weekly limit in every capture (13 vs Fable's 12.8),
+# so it is drawn under that model's name. That mapping is an inference, not a
+# documented contract.
+
+GRANT_WARN_SEC = 48 * 3600  # an unused grant this close to its end is a wall row
+GRANT_URGENT_SEC = 12 * 3600  # ...and earns a second, louder notification
+GRANT_SCOPED_KEY = "seven_day_overage_included"
+GRANT_REDEEM_AT = "claude.ai/settings/usage"
+
+
+def live_grants(data: dict, now: datetime) -> list[dict]:
+    """Grants that can still be spent: resets left, started, not ended, not
+    paused. Soonest-ending first, each with its parsed `ends_dt`."""
+    section = data.get("cedar_ember")
+    if not isinstance(section, dict):
+        return []
+    grants = []
+    for grant in section.get("grants") or []:
+        if not isinstance(grant, dict) or grant.get("paused"):
+            continue
+        if int(grant.get("resets_left") or 0) <= 0:
+            continue
+        ends = parse_reset_dt(grant.get("ends_at"))
+        starts = parse_reset_dt(grant.get("starts_at"))
+        if not ends or ends <= now or (starts and starts > now):
+            continue
+        grants.append({**grant, "ends_dt": ends})
+    return sorted(grants, key=lambda g: g["ends_dt"])
+
+
+def grant_usable_now(data: dict, grant: dict, now: datetime) -> bool:
+    """The server's own verdict, plus the account-wide cooldown it states."""
+    cooldown = parse_reset_dt((data.get("cedar_ember") or {}).get("cooldown_until"))
+    return grant.get("usable_now") is True and not (cooldown and cooldown > now)
+
+
+def scoped_pool_name(data: dict) -> str:
+    """The model behind `seven_day_overage_included`: the one scoped weekly
+    limit's model, or plain `scoped` when there are none or several."""
+    names = {
+        ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+        for lim in data.get("limits") or []
+        if isinstance(lim, dict) and lim.get("kind") == "weekly_scoped"
+    }
+    names.discard(None)
+    return names.pop().lower() if len(names) == 1 else "scoped"
+
+
+def grant_pool(data: dict, grant: dict) -> str:
+    """The widest pool a grant clears, which is what it is worth spending on."""
+    clears = grant.get("clears") or []
+    if "seven_day" in clears:
+        return "7d"
+    if GRANT_SCOPED_KEY in clears:
+        return scoped_pool_name(data)
+    return "5h"
+
+
+def grant_clears_text(data: dict, grant: dict) -> str:
+    """What spending the grant now would hand back, from the grant's own
+    `percent_used`. Pools at 0% are left out: clearing them buys nothing."""
+    label = {"five_hour": "5h", "seven_day": "7d", GRANT_SCOPED_KEY: scoped_pool_name(data)}
+    used = grant.get("percent_used") or {}
+    parts = [
+        f"{label.get(key, key)} {round(used[key])}%"
+        for key in grant.get("clears") or []
+        if isinstance(used.get(key), (int, float)) and used[key] > 0
+    ]
+    return f"clears {', '.join(parts)}" if parts else "nothing to clear yet"
+
+
+def format_grant_end(dt: datetime, now: datetime) -> str:
+    """A weekday inside the week, a date beyond it (`Mar 9`)."""
+    if (dt - now).total_seconds() <= WINDOW_7D_SEC:
+        return format_cap_eta(dt, False)
+    t = dt.astimezone(primary_tz())
+    return f"{t.strftime('%b')} {t.day}"
+
+
+def grant_for_wall(grants: list[dict], key: str, at: datetime) -> list[dict]:
+    """Grants that clear `key` and are still live at `at`, cheapest first.
+    A grant that clears fewer pools is the one to spend, because the wider
+    one is worth more on a later wall. Ties go to the one that ends first."""
+    fits = [g for g in grants if key in (g.get("clears") or []) and g["ends_dt"] > at]
+    return sorted(fits, key=lambda g: (len(g.get("clears") or []), g["ends_dt"]))
+
+
+def seven_wall_tail(data: dict, grants: list[dict], wall: datetime, now: datetime) -> str:
+    """What happens at the 7d wall. A grant that outlives the wall replaces
+    the hard stop. A grant that ends before it is named, because it is gone
+    by then."""
+    if fits := grant_for_wall(grants, "seven_day", wall):
+        left = sum(int(g.get("resets_left") or 0) for g in fits)
+        return (
+            f"; a limit reset clears it ({left} left, "
+            f"until {format_grant_end(fits[0]['ends_dt'], now)})"
+        )
+    extra = data.get("extra_usage") or {}
+    tail = "; then extra usage billing" if extra.get("is_enabled") else "; then hard stop until reset"
+    if early := [g for g in grants if "seven_day" in (g.get("clears") or [])]:
+        tail += f" · limit reset ends {format_grant_end(early[0]['ends_dt'], now)}, before the wall"
+    return tail
+
+
+def grant_expiry_advice(
+    data: dict, grants: list[dict], seven: dict | None, now: datetime
+) -> tuple[str, str] | None:
+    """The soonest grant, when its end is close enough to lose it."""
+    if not grants or (grants[0]["ends_dt"] - now).total_seconds() > GRANT_WARN_SEC:
+        return None
+    grant = grants[0]
+    msg = f"limit reset expires ~{format_cap_eta(grant['ends_dt'], False)} unused"
+    if seven and grant["ends_dt"] < seven["reset_dt"]:
+        gap = (seven["reset_dt"] - grant["ends_dt"]).total_seconds()
+        msg += f", {format_duration(int(gap))} before 7d reset"
+    return ("warn", f"{msg} · {grant_clears_text(data, grant)} · {GRANT_REDEEM_AT}")
+
+
+def grant_summary(data: dict, grants: list[dict], now: datetime) -> str | None:
+    """One line for every grant: `resets: 7d ×1 until Tue 15 20:59 · fable ×3 until Mar 9`."""
+    pools: dict[str, list[dict]] = {}
+    for grant in grants:
+        pools.setdefault(grant_pool(data, grant), []).append(grant)
+    if not pools:
+        return None
+    mult = "×" if supports_unicode() else "x"
+    parts = [
+        f"{pool} {mult}{sum(int(g.get('resets_left') or 0) for g in group)} "
+        f"until {format_grant_end(group[0]['ends_dt'], now)}"
+        for pool, group in pools.items()
+    ]
+    return "resets: " + " · ".join(parts)
+
+
+def grant_inventory(data: dict, now: datetime) -> dict | None:
+    """Claude's grants in the calendar's banked-reset shape (the one Codex's
+    `rate_limit_reset_credits` uses): one credit per reset left. None when
+    the payload has no grant section at all, which is not the same as zero."""
+    if not isinstance(data.get("cedar_ember"), dict):
+        return None
+    credits = [
+        {"expires_at": g.get("ends_at"), "status": "available"}
+        for g in live_grants(data, now)
+        for _ in range(int(g.get("resets_left") or 0))
+    ]
+    return {"available_count": len(credits), "credits": credits}
+
+
 def build_advice(
     data: dict,
     windows: list[dict],
@@ -2094,6 +2278,7 @@ def build_advice(
     advice: list[tuple[str, str]] = []
     seven_warned = False
     seven = next((w for w in windows if w["name"] == "7d"), None)
+    grants = live_grants(data, now)
 
     for w in windows:
         name, util, pace = w["name"], w["util"], w["pace"]
@@ -2106,6 +2291,13 @@ def build_advice(
             if name == "5h" and seven and seven["util"] < 100:
                 parts.append(f"{100 - seven['util']}% of 7d left")
             parts.append(f"back {format_reset_weekday(w['reset_dt'])}")
+            # A grant that clears this wall beats waiting for it. Never
+            # offered for 5h: that wall lifts within hours on its own.
+            key = "seven_day" if name == "7d" else None if name == "5h" else GRANT_SCOPED_KEY
+            if key and any(
+                grant_usable_now(data, g, now) for g in grant_for_wall(grants, key, now)
+            ):
+                parts.append(f"a limit reset clears it now ({GRANT_REDEEM_AT})")
             advice.append(("warn", " · ".join(parts)))
             if name == "7d":
                 seven_warned = True
@@ -2124,12 +2316,7 @@ def build_advice(
                 f"{format_duration(int(gap))} before reset"
             )
             if name == "7d":
-                extra = data.get("extra_usage") or {}
-                msg += (
-                    "; then extra usage billing"
-                    if extra.get("is_enabled")
-                    else "; then hard stop until reset"
-                )
+                msg += seven_wall_tail(data, grants, w["cap_eta"], now)
                 seven_warned = True
             advice.append(("warn", msg))
 
@@ -2147,14 +2334,17 @@ def build_advice(
             f"7d dry ~{format_cap_eta(dry, False)}, "
             f"{format_duration(int(gap))} before reset"
         )
-        extra = data.get("extra_usage") or {}
-        msg += (
-            "; then extra usage billing"
-            if extra.get("is_enabled")
-            else "; then hard stop until reset"
-        )
+        msg += seven_wall_tail(data, grants, dry, now)
         advice.append(("warn", msg))
         seven_warned = True
+
+    # A grant about to end unused is a wall too: what it would hand back is
+    # lost at a known time. The summary below names every other grant, so
+    # the one this row is about is not printed twice.
+    if expiring := grant_expiry_advice(data, grants, seven, now):
+        advice.append(expiring)
+    if summary := grant_summary(data, grants[1:] if expiring else grants, now):
+        advice.append(("info", summary))
 
     # budget line: one frame, left to right — runway, the ration, the
     # landing; degrades when the week is nearly over
@@ -2254,183 +2444,6 @@ def advice_segment_hot(seg: str) -> bool:
     return False
 
 
-def info_usage_single(
-    token: str, label: str, raw: bool, trace: bool = False
-) -> tuple[int, dict | None]:
-    """Fetch usage stats for a single account."""
-    try:
-        url = "https://api.anthropic.com/api/oauth/usage"
-        headers = oauth_headers(token)
-
-        log_http(
-            "REQUEST",
-            {
-                "method": "GET",
-                "url": url,
-                "headers": {
-                    k: (f"Bearer sk-...{v[-4:]}" if k.lower() == "authorization" else v)
-                    for k, v in headers.items()
-                },
-            },
-            trace,
-        )
-
-        resp = httpx.get(url, headers=headers, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-
-        log_http(
-            "RESPONSE",
-            {
-                "status": resp.status_code,
-                "headers": dict(resp.headers),
-                "body": data,
-            },
-            trace,
-        )
-
-        clear_fetch_failure(get_alias_from_label(label))
-        return EXIT_OK, data
-
-    except httpx.HTTPStatusError as e:
-        note_usage_http_error(label, e)
-        return EXIT_RUNTIME, None
-    except httpx.HTTPError as e:
-        note_usage_transport_error(label, e)
-        return EXIT_RUNTIME, None
-
-
-def note_usage_http_error(label: str, e: httpx.HTTPStatusError) -> None:
-    """Log a non-2xx usage response and remember it for the stale badge."""
-    status = e.response.status_code
-    retry_after = e.response.headers.get("retry-after")
-    note_fetch_failure(get_alias_from_label(label), status, retry_after)
-    LOGGER.error(
-        "%s: request failed (%d)%s",
-        label,
-        status,
-        f", Retry-After {retry_after}s" if retry_after else "",
-    )
-    body = getattr(e.response, "text", "")
-    if body:
-        LOGGER.error("%s: %s", label, body)
-
-
-def note_usage_transport_error(label: str, e: httpx.HTTPError) -> None:
-    """Log a transport failure (DNS, TLS, timeout) and remember it."""
-    LOGGER.error("%s: %s: %s", label, type(e).__name__, e)
-    note_fetch_failure(get_alias_from_label(label), "000")
-
-
-async def fetch_profile_async(
-    client: httpx.AsyncClient, token: str, label: str
-) -> dict | None:
-    """Fetch profile for a single credential. Returns profile dict or None."""
-    url = "https://api.anthropic.com/api/oauth/profile"
-    headers = axios_headers(token, content_type=True, no_cache=True)
-    try:
-        resp = await client.get(url, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
-    except httpx.HTTPError as e:
-        LOGGER.debug("%s: profile fetch failed: %s", label, e)
-        return None
-
-
-async def fetch_all_profiles_async(
-    credentials: list[tuple[Path, str]],
-    max_age: int = PROFILE_TTL_SEC,
-) -> dict[str, dict | None]:
-    """Fetch profiles for all credentials sequentially.
-
-    `max_age` bounds how stale a shared profile.cache may be before we
-    re-hit the API. The tier is NOT a reason to shorten it — it is overlaid
-    from the credentials file (profile_with_credential_tier); the profile is
-    fetched for the org uuid and subscription dates, which do not move.
-    """
-    results = {}
-    async with httpx.AsyncClient(limits=HTTP_LIMITS, timeout=HTTP_TIMEOUT) as client:
-        for cred_path, token in credentials:
-            label = str(cred_path)
-            alias = get_alias_from_label(label)
-            if profile := read_shared_profile_cache(alias, max_age=max_age):
-                results[label] = profile
-                continue
-            profile = await fetch_profile_async(client, token, label)
-            results[label] = profile
-            if profile:
-                write_shared_profile_cache(alias, profile)
-    return results
-
-
-async def info_usage_single_async(
-    client: httpx.AsyncClient, token: str, label: str, trace: bool = False
-) -> tuple[int, dict | None]:
-    """Async fetch usage stats for a single account."""
-    url = "https://api.anthropic.com/api/oauth/usage"
-    headers = oauth_headers(token)
-
-    log_http(
-        "REQUEST",
-        {
-            "method": "GET",
-            "url": url,
-            "headers": {
-                k: (f"Bearer sk-...{v[-4:]}" if k.lower() == "authorization" else v)
-                for k, v in headers.items()
-            },
-        },
-        trace,
-    )
-
-    try:
-        resp = await client.get(url, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-
-        log_http(
-            "RESPONSE",
-            {
-                "status": resp.status_code,
-                "headers": dict(resp.headers),
-                "body": data,
-            },
-            trace,
-        )
-
-        clear_fetch_failure(get_alias_from_label(label))
-        return EXIT_OK, data
-
-    except httpx.HTTPStatusError as e:
-        note_usage_http_error(label, e)
-        return EXIT_RUNTIME, None
-    except httpx.HTTPError as e:
-        note_usage_transport_error(label, e)
-        return EXIT_RUNTIME, None
-
-
-async def fetch_all_usage_async(
-    credentials: list[tuple[Path, str]], trace: bool = False
-) -> dict[str, tuple[int, dict | None]]:
-    """Fetch usage for all credentials sequentially."""
-    results = {}
-    async with httpx.AsyncClient(limits=HTTP_LIMITS, timeout=HTTP_TIMEOUT) as client:
-        for cred_path, token in credentials:
-            label = str(cred_path)
-            alias = get_alias_from_label(label)
-            state, pooled = pooled_usage(alias)
-            if state == "fresh":
-                results[label] = (EXIT_OK, pooled)
-                continue
-            code, data = await info_usage_single_async(client, token, label, trace)
-            if code == EXIT_OK and data:
-                write_shared_usage_cache(alias, data)
-            elif stale := stale_usage(alias):
-                code, data = EXIT_OK, stale
-            results[label] = (code, data)
-    return results
-
-
 def validate_executable(path_str: str) -> Path | None:
     """Validate that path is an executable file."""
     try:
@@ -2521,6 +2534,7 @@ EVENT_SEVERITY = {
     "full": ("urgent", "critical"),
     "threshold": ("high", "timeSensitive"),
     "pace": ("high", "timeSensitive"),
+    "grant": ("high", "timeSensitive"),
     "reset": ("default", "active"),
     "delta": ("low", "passive"),
 }
@@ -2535,6 +2549,7 @@ def notify_ntfy(url: str, title: str, message: str, event: str) -> None:
             content=message.encode(),
             headers={"Title": title, "Priority": priority, "Tags": "claude"},
             timeout=10,
+            verify=tls_context(),
         ).raise_for_status()
     except httpx.HTTPError as e:
         LOGGER.warning("ntfy push failed: %s", e)
@@ -2570,6 +2585,7 @@ def notify_bark(url: str, title: str, message: str, event: str) -> None:
             f"{url.rstrip('/')}/{quote(title)}/{quote(message)}",
             params=params,
             timeout=10,
+            verify=tls_context(),
         ).raise_for_status()
     except httpx.HTTPError as e:
         LOGGER.warning("bark push failed: %s", e)
@@ -2604,6 +2620,11 @@ def format_notification_message(event: str, account: str, data: dict) -> str:
         return f"{account}: {window} pace {pace}x, cap ~{cap} before reset"
     if event == "reset":
         return f"{account}: quota reset at {data.get('reset_time', '')}"
+    if event == "grant":
+        return (
+            f"{account}: limit reset expires {data.get('reset_time', '')} unused"
+            f" · {data.get('clears', '')} · {GRANT_REDEEM_AT}"
+        )
     return f"{account}: {event}"
 
 
@@ -2621,6 +2642,8 @@ def notification_event_id(event: str, account: str, data: dict) -> str:
     parts = [event, account or "default", window, reset]
     if event in ("delta", "threshold"):
         parts.append(str(data.get("utilization", "unknown")))
+    if event == "grant":
+        parts += [str(data.get("grant_id") or "unknown"), str(data.get("stage") or "warn")]
     return ":".join(parts)
 
 
@@ -2632,7 +2655,7 @@ def send_notification(
 ) -> None:
     """Fan out a notification to every configured channel.
 
-    Events: "threshold", "full", "delta", "pace", "reset".
+    Events: "threshold", "full", "delta", "pace", "grant", "reset".
     Channels: ntfy/bark push (NOTIFY_CHANNELS, additive), then either a
     custom notifier script (JSON on stdin, replaces system notify) or
     the OS notification as the local channel.
@@ -2725,8 +2748,10 @@ def print_window_line(
     entry: dict | None = None,
     delta: int = 0,
     dim_delta: bool = False,
+    age: int = 0,
 ) -> None:
-    """Print one window row: tag, usage%, dual bar, remaining/reset, delta, pace."""
+    """Print one window row: tag, usage%, dual bar, remaining/reset, delta, pace.
+    `age` marks a number read that long ago: `~2h 5m`, in place of its pace."""
     print_row_tag(tag, use_color)
 
     time_pct = int(entry["elapsed_frac"] * 100) if entry else None
@@ -2748,11 +2773,18 @@ def print_window_line(
             reset_str = format_reset_short(entry["reset_dt"])
         else:
             reset_str = format_reset_weekday(entry["reset_dt"])
-        line += f"  {remain_str:<8s} {reset_str:<12s}"
+        when = f"{reset_str:<12s}"
+        if use_color:
+            when = f"{BOLD if util >= 100 else ''}{CYAN}{when}{RESET}"
+        line += f"  {remain_str:<8s} {when}"
     else:
         line += f"  {'':8s} {'':12s}"
     line += f" {format_delta_col(delta, use_color, dim_delta)}"
-    line += f" {format_pace_col(pace, use_color)}"
+    if age:
+        mark = f"~{format_duration(age)}"
+        line += f" {DIM}{mark}{RESET}" if use_color else f" {mark}"
+    else:
+        line += f" {format_pace_col(pace, use_color)}"
     print(line.rstrip())
 
 
@@ -2798,13 +2830,49 @@ def print_no_session_line(tag: str, use_color: bool) -> None:
     print(f"     {format_bar(0, color=use_color)}  no session")
 
 
+def fit_clauses(text: str, width: int) -> list[str]:
+    """Break an advice sentence into lines of at most `width` columns: at
+    its clauses first (`; ` keeps its `;`, ` · ` is dropped at the break),
+    then between words. A width of 0 or less keeps the sentence whole."""
+    if width <= 0 or len(text) <= width:
+        return [text]
+    parts = re.split(r"(; | · )", text)
+    lines, line = [], parts[0]
+    for sep, clause in zip(parts[1::2], parts[2::2]):
+        if len(line) + len(sep) + len(clause) <= width:
+            line += sep + clause
+        else:
+            lines.append(line + sep.strip() if sep == "; " else line)
+            line = clause
+    lines.append(line)
+    return [
+        short
+        for line in lines
+        for short in (textwrap.wrap(line, width) if len(line) > width else [line])
+    ]
+
+
+def print_block_rule(segs: list[tuple[str, str]], use_color: bool) -> None:
+    """The block's header rule; segs are (plain, colored) pieces."""
+    plain = " ".join(p for p, _ in segs)
+    body = " ".join(c if use_color else p for p, c in segs)
+    cols = shutil.get_terminal_size().columns
+    rule_w = max(0, min(cols - 1, 78) - len(plain) - 4)
+    h = "─" if supports_unicode() else "-"
+    if use_color:
+        print(f"\n{DIM}{h * 2}{RESET} {body} {DIM}{h * rule_w}{RESET}")
+    else:
+        print(f"\n{h * 2} {body} {h * rule_w}")
+
+
 def format_usage_display(
     data: dict,
     label: str | None = None,
     prev_data: dict | None = None,
     profile: dict | None = None,
-    cached: bool = False,
     log_dir: Path | None = None,
+    now: datetime | None = None,
+    history: tuple[list[Sample], dict | None] | None = None,
 ) -> None:
     """Format and print usage stats: one dual bar (usage + window-elapsed) per window.
 
@@ -2819,6 +2887,10 @@ def format_usage_display(
     The ledger row needs WEEK_STRIP_MIN_COLS; narrow terminals keep the
     quota rows and drop it.
 
+    `history` is None to read the account's samples and forecast from the
+    shared store; a (samples, forecast) pair is drawn as given and the store
+    is neither read nor written (the demo). `now` pins the clock.
+
     Format (wide):
         ── [20x] Alias · period ends ~Aug 11 ──────────────────────────
         5h     22% ██░░░░░░░░  4h 11m   @20:59        +3%  1.4x
@@ -2828,7 +2900,7 @@ def format_usage_display(
          !  7d dry ~Thu 23 09:00, 2d 15h before reset; then extra usage billing
                    budget: ~18 windows left · 1.1%/window stays even
     """
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     use_color = supports_color()
     windows = analyze_windows(data, now)
     by_name = {w["name"]: w for w in windows}
@@ -2860,29 +2932,17 @@ def format_usage_display(
         else:
             alias_color = BOLD
         segs.append((alias, f"{alias_color}{alias}{RESET}"))
-        # provenance rides the rule too: a frozen 100% account says
-        # (cached); one whose last fetch failed says how old the numbers
-        # are and why (the footer counts down to the retry)
+        # provenance rides the rule too: numbers nobody has heard since a
+        # while ago say how long
         if stale := data.get("_stale"):
             badge = format_stale_badge(stale)
             segs.append((badge, f"{YELLOW}{badge}{RESET}"))
-        elif cached:
-            segs.append(("(cached)", f"{DIM}(cached){RESET}"))
         # sub/period note rides the rule; when it truncates the budget it
         # turns yellow — that date is now the number the block runs on
         if sub_note := get_sub_note(profile, now):
             note_color = YELLOW if access_bites else DIM
             segs.append((f"· {sub_note}", f"{note_color}· {sub_note}{RESET}"))
-
-        plain = " ".join(p for p, _ in segs)
-        body = " ".join(c if use_color else p for p, c in segs)
-        cols = shutil.get_terminal_size().columns
-        rule_w = max(0, min(cols - 1, 78) - len(plain) - 4)
-        h = "─" if supports_unicode() else "-"
-        if use_color:
-            print(f"\n{DIM}{h * 2}{RESET} {body} {DIM}{h * rule_w}{RESET}")
-        else:
-            print(f"\n{h * 2} {body} {h * rule_w}")
+        print_block_rule(segs, use_color)
     else:
         print()
 
@@ -2906,8 +2966,9 @@ def format_usage_display(
             use_color,
             entry=entry,
             delta=section_delta("five_hour", five_util),
+            age=row_age(data, "session", now),
         )
-    else:
+    elif "five_hour" in data and not no_five_hour_cap(data):
         print_no_session_line("5h", use_color)
 
     seven = data.get("seven_day") or {}
@@ -2920,6 +2981,7 @@ def format_usage_display(
             use_color,
             entry=seven_entry,
             delta=section_delta("seven_day", seven_util),
+            age=row_age(data, "weekly_all", now),
         )
     else:
         print_no_session_line("7d", use_color)
@@ -2942,6 +3004,9 @@ def format_usage_display(
                 model = (scope.get("model") or {}).get("display_name") or lim.get("kind")
                 prev_scoped[model] = int(lim.get("percent", 0) or 0)
 
+    # these move only when someone runs /usage, so they carry their own age
+    # unless the block's badge already says it
+    scoped_age = row_age(data, "weekly_scoped", now)
     for lim in data.get("limits") or []:
         scope = lim.get("scope")
         if not scope:
@@ -2957,6 +3022,7 @@ def format_usage_display(
             entry=by_name.get(model),
             delta=util - prev_scoped.get(model, util),
             dim_delta=True,
+            age=scoped_age,
         )
 
     # extra usage credits (overage spend)
@@ -2972,30 +3038,18 @@ def format_usage_display(
         bar = format_bar(util, color=use_color)
         print(f"{util:3d}% {bar}  {used / scale:.2f}/{limit / scale:.2f} {cur} extra")
 
-    # prepaid credit balance (attached by the fetch layer; not an API
-    # field). Zero-balance accounts stay silent — an empty wallet row on
-    # every account is noise, not signal.
-    prepaid = data.get("_prepaid") or {}
-    amount = prepaid.get("amount")
-    if amount and amount > 0:
-        cur = prepaid.get("currency") or "USD"
-        auto = (prepaid.get("auto_reload_settings") or {}).get("enabled")
-        print_row_tag("bal", use_color)
-        note = f"{amount / 100:.2f} {cur} prepaid" + (" · auto-reload" if auto else "")
-        if use_color:
-            print(f"{'':4s} {'':10s}  {DIM}{note}{RESET}")
-        else:
-            print(f"{'':4s} {'':10s}  {note}")
-
     # one sample load feeds both consumers: the ledger draws where the
     # week went, the forecast projects where the rest of it goes. History
     # is the ACCOUNT's (partitioned by uuid across every store), not the
-    # directory's — where a sample landed depends on who fetched it.
+    # directory's — where a sample landed depends on who logged it.
     alias = get_alias_from_label(label) if label else ""
     acct_uuid = ((profile or {}).get("account") or {}).get("uuid") or ""
     corpus = None
     samples: list[Sample] = []
-    if label:
+    forecast = None
+    if history is not None:
+        samples, forecast = history
+    elif label:
         samples, corpus = load_account_corpus(alias, acct_uuid, log_dir)
 
     # The projection is built BEFORE the surfaces that read it, because both
@@ -3006,15 +3060,17 @@ def format_usage_display(
     # different model, on the same week, in the same breath. The ledger row
     # joined them when its ahead-cells learned which ones are nights.
     projection = None
-    forecast = None
     if seven_entry and samples and label:
-        forecast = read_forecast_cache(alias)
-        if not forecast:
-            forecast = weekday_burn_forecast(samples, acct_uuid, now)
-            if forecast:
-                if corpus:
-                    forecast["corpus"] = corpus.stamp()
-                write_forecast_cache(alias, forecast)
+        if history is None:
+            forecast = read_forecast_cache(alias)
+            if forecast and (forecast.get("corpus") or {}).get("uuid") not in (None, acct_uuid):
+                forecast = None  # learned from whoever was signed in here before
+            if not forecast:
+                forecast = weekday_burn_forecast(samples, acct_uuid, now)
+                if forecast:
+                    if corpus:
+                        forecast["corpus"] = corpus.stamp()
+                    write_forecast_cache(alias, forecast)
         projection = project_week(
             forecast, seven_entry, now, access[0] if access else None
         )
@@ -3029,111 +3085,209 @@ def format_usage_display(
             forecast=forecast,
         )
 
-    advice = build_advice(data, windows, access, projection, now, forecast)
+    advised = advisable(data, now)
+    advice = build_advice(advised, analyze_windows(advised, now), access, projection, now, forecast)
 
     # advisor: pace warnings jut left for attention; the budget line sits
     # in the bar column, part of the block's reading order. Within it,
     # the segments that should stop the eye — a binding access end, a
     # landing projection at/near cap — surface in yellow; the rest stays dim.
+    # A terminal narrower than a sentence gets it broken at its clauses, in
+    # the same column, rather than wrapped mid-word under the rows; piped
+    # output keeps one line per thought.
+    width = shutil.get_terminal_size().columns - 1 if sys.stdout.isatty() else 0
     for level, msg in advice:
         if level == "warn":
-            if use_color:
-                print(f" {YELLOW}!  {msg}{RESET}")
-            else:
-                print(f" !  {msg}")
+            for i, line in enumerate(fit_clauses(msg, width - 4)):
+                lead = " !  " if i == 0 else "    "
+                if use_color:
+                    print(f" {YELLOW}{lead[1:]}{line}{RESET}")
+                else:
+                    print(f"{lead}{line}")
         else:
             indent = " " * ROW_BAR_INDENT
-            if use_color:
-                print(indent + f"{DIM} · {RESET}".join(
-                    f"{YELLOW}{seg}{RESET}" if advice_segment_hot(seg)
-                    else f"{DIM}{seg}{RESET}"
-                    for seg in msg.split(" · ")
-                ))
-            else:
-                print(f"{indent}{msg}")
+            for line in fit_clauses(msg, width - ROW_BAR_INDENT):
+                if use_color:
+                    print(indent + f"{DIM} · {RESET}".join(
+                        f"{YELLOW}{seg}{RESET}" if advice_segment_hot(seg)
+                        else f"{DIM}{seg}{RESET}"
+                        for seg in line.split(" · ")
+                    ))
+                else:
+                    print(f"{indent}{line}")
+
+
+def meter_tag(meter: Any) -> str:
+    """The 5-column row tag of a provider meter. An extra limit's windows
+    carry their span after a short name (`gpt5h`, `gpt7d`, `cod7d`), so
+    a limit's 5h and 7d rows do not share a tag."""
+    if base := {"session": "5h", "weekly_all": "7d"}.get(meter.key):
+        return base
+    label, _, span = meter.name.rpartition(" ")
+    prefix = re.sub(r"[^a-z0-9]", "", label.lower())
+    return prefix[: max(1, 5 - len(span))] + span if prefix else span[:5]
+
+
+def format_meter_block(snapshot: Any, now: datetime) -> None:
+    """Print a provider snapshot (a Codex account) in the same block grammar.
+
+        ── [codex pro] work ──────────────────────────────────────────────
+        5h     31% ███▒░░░░░░  2h 40m   @10:00              0.7x
+        7d     64% ██████▒▒░░  18h 40m  @Wed 9 02:00        0.7x
+
+    Rows only: no ledger, advice, or notifications. A failed refresh keeps
+    the last rows, puts their age on the rule as Claude's blocks do
+    (`(stale 3h 10m · !)`), and says why underneath. A window whose reset
+    has passed has no current reading: `no session`, never the old number.
+    """
+    use_color = supports_color()
+    rows = []
+    for meter in snapshot.meters:
+        tag = meter_tag(meter)
+        entry = None
+        if meter.timed and meter.reset > now.timestamp():
+            entry = meter.entry(now)
+            # same pace rule as analyze_windows: no reading on nothing spent
+            if not meter.used or entry["elapsed_frac"] < PACE_MIN_ELAPSED_FRAC:
+                entry["pace"] = None
+        rows.append((tag, meter, entry))
+    worst_pace = max((e["pace"] for _, _, e in rows if e and e["pace"]), default=0.0)
+    alias_color = (
+        f"{BOLD}{RED}" if worst_pace >= 1.5
+        else f"{BOLD}{YELLOW}" if worst_pace >= PACE_WARN_RATIO
+        else BOLD
+    )
+    chip = f"[{snapshot.provider} {snapshot.tier}]" if snapshot.tier else f"[{snapshot.provider}]"
+    if snapshot.managed:
+        chip = f"[{snapshot.provider_label} #{snapshot.managed.id} · Codex]"
+    segs = [
+        (chip, f"{DIM}{chip}{RESET}"),
+        (snapshot.account, f"{alias_color}{snapshot.account}{RESET}"),
+    ]
+    if snapshot.error and snapshot.observed:
+        badge = format_stale_badge(
+            {"age": max(0.0, now.timestamp() - snapshot.observed), "code": snapshot.error}
+        )
+        segs.append((badge, f"{YELLOW}{badge}{RESET}"))
+    if snapshot.managed and snapshot.managed.status != "active":
+        segs.append((snapshot.managed.status, f"{YELLOW}{snapshot.managed.status}{RESET}"))
+    count = snapshot.banked_count
+    if count is not None or snapshot.managed:
+        bank = f"{count} banked reset{'s' if count != 1 else ''}" if count is not None else "banked resets unknown"
+        expiry = next(iter(snapshot.reset_expiries), None)
+        color = CYAN if count else DIM
+        if expiry is not None:
+            left = expiry - now.timestamp()
+            if left <= GRANT_WARN_SEC:
+                color = YELLOW
+            end = datetime.fromtimestamp(expiry, primary_tz())
+            bank += f" · expires {end:%d %b %H:%M}" if left > 0 else " · verify expiry"
+        if snapshot.stale(now):
+            color = DIM
+        separator = "──" if supports_unicode() else "--"
+        segs.append((f"{separator} {bank}", f"{DIM}{separator}{RESET} {color}{bank}{RESET}"))
+    print_block_rule(segs, use_color)
+    for tag, meter, entry in rows:
+        # a reading with no reset time is shown as is; one whose reset has
+        # passed belongs to a window that is over
+        undated = meter.reset is None and meter.used is not None and meter.state != "inactive"
+        if entry or undated:
+            print_window_line(tag, min(100, int(meter.used)), use_color, entry=entry)
+        else:
+            print_no_session_line(tag, use_color)
+    if snapshot.error:
+        note = f"{' ' * ROW_BAR_INDENT}{snapshot.error}"
+        print(f"{DIM}{note}{RESET}" if use_color else note)
+
+
+def print_codex_blocks(sources: Any, now: datetime) -> bool:
+    """One block per Codex snapshot; False when one had nothing to show.
+
+    The exit rule is Claude's: last numbers kept after a failed refresh,
+    marked stale on the rule, count as shown; no numbers at all fail."""
+    shown = True
+    for source in sources:
+        for snapshot in source.load():
+            format_meter_block(snapshot, now)
+            shown = shown and bool(snapshot.meters or not snapshot.error)
+        if error := getattr(source, "error", ""):
+            LOGGER.error("%s", error)
+            shown = False
+    return shown
+
+
+def info_demo(source: Any) -> int:
+    """The glance from synthetic snapshots: pinned clock, synthetic history,
+    no credentials, provider requests, or store reads and writes."""
+    now = source.now
+    # the demo's plan labels, as the profile fields the tier chip reads
+    tiers = {
+        "max 20x": {"organization": {"rate_limit_tier": "default_claude_max_20x"}},
+        "pro": {"account": {"has_claude_pro": True}},
+    }
+    for snapshot in source.load():
+        if snapshot.provider != "claude":
+            format_meter_block(snapshot, now)
+            continue
+        samples = [
+            Sample(o.at, 0.0, o.meter.used, snapshot.uuid, round(o.meter.reset / 60) * 60)
+            for o in snapshot.observations
+            if o.meter.key == "weekly_all" and o.meter.timed
+        ]
+        data = dict(snapshot.payload)
+        if snapshot.error:
+            data["_stale"] = {"age": now.timestamp() - snapshot.observed, "code": snapshot.error}
+        format_usage_display(
+            data,
+            snapshot.account,
+            profile=tiers.get(snapshot.tier),
+            now=now,
+            history=(samples, snapshot.forecast),
+        )
+    print()
+    return EXIT_OK
+
+
+def info_profile(logins: list[ClaudeLogin]) -> int:
+    """Who each Claude account is, from what Claude Code keeps on disk."""
+    state = claude_state()
+    found = {str(login.path): claude_profile(login, state, save=False) for login in logins}
+    print(json.dumps(found if len(found) > 1 else next(iter(found.values())), indent=2))
+    return EXIT_OK if any(found.values()) else EXIT_RUNTIME
 
 
 def info_usage(
-    credentials: list[tuple[Path, str]],
-    raw: bool,
-    trace: bool = False,
+    logins: list[ClaudeLogin],
+    raw: bool = False,
     log_dir: Path | None = None,
     no_log: bool = False,
+    codex_sources: Any = (),
 ) -> int:
-    """Show API usage stats for all accounts."""
-    # Use async for multiple credentials
-    if len(credentials) > 1:
-        results = asyncio.run(fetch_all_usage_async(credentials, trace))
-
-        if raw:
-            output = {label: data for label, (code, data) in results.items() if data}
-            print(json.dumps(output, indent=2))
-            return EXIT_OK
-
-        # profiles carry the org uuid + subscription period; the tier chip
-        # is overlaid from the credentials file, same as watch mode
-        profiles = asyncio.run(fetch_all_profiles_async(credentials))
-        profiles = {
-            str(path): profile_with_credential_tier(profiles.get(str(path)), path)
-            for path, _ in credentials
-        }
-
-        exit_code = EXIT_OK
-        for cred_path, token in credentials:
-            label = str(cred_path)
-            code, data = results.get(label, (EXIT_RUNTIME, None))
-            if code != EXIT_OK:
-                exit_code = code
-                continue
-            if data:
-                attach_prepaid(data, profiles.get(label), token, label)
-                format_usage_display(data, label, profile=profiles.get(label))
-                if not no_log:
-                    log_usage_jsonl(label, data, False, log_dir, profiles.get(label))
-
-        print()
-        return exit_code
-
-    # Single credential - use sync
+    """One glance: a block per Claude account, then the Codex blocks."""
+    exit_code = EXIT_OK
+    state = claude_state() if logins else {}
+    readings = {}
+    for login in logins:
+        label = str(login.path)
+        profile = claude_profile(login, state, save=not no_log)
+        data = claude_usage(login, state, profile, log_dir, save=not no_log)
+        if not data:
+            LOGGER.error("%s: %s", display_alias(label), NO_READING)
+            exit_code = EXIT_RUNTIME
+        elif raw:
+            readings[label] = {k: v for k, v in data.items() if not k.startswith("_")}
+        else:
+            format_usage_display(
+                settled(data, datetime.now(timezone.utc)), label, profile=profile, log_dir=log_dir
+            )
     if raw:
-        cred_path, token = credentials[0]
-        label = str(cred_path)
-        state, data = pooled_usage(get_alias_from_label(label))
-        if state == "fetch":
-            code, data = info_usage_single(token, label, raw, trace)
-            if code == EXIT_OK and data:
-                write_shared_usage_cache(get_alias_from_label(label), data)
-        if data:
-            print(json.dumps({label: data}, indent=2))
-        return EXIT_OK
-
-    cred_path, token = credentials[0]
-    alias = get_alias_from_label(str(cred_path))
-    state, data = pooled_usage(alias)
-    if state == "fresh":
-        code = EXIT_OK
-    else:
-        code, data = info_usage_single(token, str(cred_path), raw, trace)
-        if code == EXIT_OK and data:
-            write_shared_usage_cache(alias, data)
-        elif stale := stale_usage(alias):
-            code, data = EXIT_OK, stale
-    if data:
-        profiles = asyncio.run(fetch_all_profiles_async(credentials))
-        profiles = {
-            str(cred_path): profile_with_credential_tier(
-                profiles.get(str(cred_path)), cred_path
-            )
-        }
-        attach_prepaid(data, profiles.get(str(cred_path)), token, str(cred_path))
-        format_usage_display(data, str(cred_path), profile=profiles.get(str(cred_path)))
-        if not no_log:
-            log_usage_jsonl(
-                str(cred_path), data, False, log_dir, profiles.get(str(cred_path))
-            )
-
+        if readings:
+            print(json.dumps(readings, indent=2))
+        return exit_code
+    if not print_codex_blocks(codex_sources, datetime.now(timezone.utc)):
+        exit_code = exit_code or EXIT_RUNTIME
     print()
-    return code
+    return exit_code
 
 
 def move_cursor_home() -> None:
@@ -3174,7 +3328,11 @@ def account_is_terminal(data: dict) -> bool:
     extra = data.get("extra_usage") or {}
     spend = data.get("spend") or {}
     paid_path = extra.get("is_enabled") is True or spend.get("enabled") is True
-    return weekly_spent and not paid_path
+    # A live grant that clears the weekly pool can be spent on claude.ai at
+    # any moment, so the payload is not frozen until the reset either.
+    now = datetime.now(timezone.utc)
+    reset_path = bool(grant_for_wall(live_grants(data, now), "seven_day", now))
+    return weekly_spent and not paid_path and not reset_path
 
 
 def terminal_reset(data: dict) -> datetime | None:
@@ -3219,171 +3377,6 @@ def get_earliest_reset(data: dict) -> datetime | None:
     return min(resets) if resets else None
 
 
-def claude_activity_ts() -> float | None:
-    """When Claude Code last did something on this machine, from files it
-    keeps under its config dir: history.jsonl (a prompt was sent) and the
-    statusline's per-session render state (a frame was drawn — in any
-    container sharing this ~/.claude). None when neither exists: unknown,
-    and unknown never blocks a fetch."""
-    config_dir = os.getenv("CLAUDE_CONFIG_DIR")
-    home = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
-    newest: float | None = None
-    def see(ts: float) -> None:
-        nonlocal newest
-        newest = ts if newest is None or ts > newest else newest
-    try:
-        see((home / "history.jsonl").stat().st_mtime)
-    except OSError:
-        pass
-    try:
-        with os.scandir(data_root() / "sessions") as it:
-            for entry in it:
-                try:
-                    see(entry.stat().st_mtime)
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    return newest
-
-
-def idle_since(last_fetch_at: float | None, next_reset: datetime | None) -> bool:
-    """Should this cycle skip the request? Yes when we fetched before, no
-    window reset has passed since, and Claude Code has done nothing since
-    that fetch — the numbers cannot have moved except by the clock, and the
-    clock's only events (resets) are watched separately. A fixed-interval
-    poll of an idle account is the request that only ever finds what it
-    already knows (and keeps the shared bucket warm for a 429)."""
-    if last_fetch_at is None:
-        return False
-    if next_reset is not None and next_reset.timestamp() <= datetime.now(timezone.utc).timestamp():
-        return False
-    activity = claude_activity_ts()
-    if activity is None:
-        return False
-    return activity <= last_fetch_at
-
-
-def idle_usage(alias: str) -> dict | None:
-    """The last usage.cache at any age, badged idle (not a failure)."""
-    data = read_shared_usage_cache(alias, max_age=None)
-    if not data:
-        return None
-    data["_stale"] = {"age": data.get("_cache_age", 0), "code": "idle"}
-    return data
-
-
-def fetch_or_use_cache(
-    label: str,
-    cred_path: Path,
-    terminal_accounts: dict,
-    credential_tokens: dict,
-    now: datetime,
-    trace: bool,
-) -> tuple[dict | None, bool, int]:
-    """Fetch usage data or use cache. Returns (data, used_cache, exit_code)."""
-    alias = get_alias_from_label(label)
-    if cached := terminal_cached_usage(label, alias, terminal_accounts, now):
-        return cached, True, EXIT_OK
-
-    refreshed_token = refresh_token_if_needed(cred_path)
-    if refreshed_token:
-        credential_tokens[label] = refreshed_token
-        LOGGER.debug("%s: token refreshed", label)
-    else:
-        # Re-read from file to ensure we have the latest token
-        file_token = get_token_from_file(cred_path)
-        if file_token and file_token != credential_tokens.get(label):
-            credential_tokens[label] = file_token
-            LOGGER.debug("%s: token reloaded from file", label)
-
-    token = credential_tokens.get(label)
-    if not token:
-        LOGGER.warning("%s: no valid token", label)
-        return None, False, EXIT_RUNTIME
-
-    state, pooled = pooled_usage(alias)
-    if state == "fresh":
-        LAST_FETCH_AT[label] = float(pooled.get("fetched_at") or datetime.now(timezone.utc).timestamp())
-        return pooled, False, EXIT_OK
-    if label not in FORCE_FETCH and idle_since(LAST_FETCH_AT.get(label), LAST_RESET.get(label)):
-        if idle := idle_usage(alias):
-            return idle, True, EXIT_OK
-    code, data = info_usage_single(token, label, False, trace)
-    if code == EXIT_OK and data:
-        write_shared_usage_cache(alias, data)
-        LAST_FETCH_AT[label] = datetime.now(timezone.utc).timestamp()
-        LAST_RESET[label] = get_earliest_reset(data)
-        return data, False, code
-    if stale := stale_usage(alias):
-        return stale, True, EXIT_OK
-    return None, False, code
-
-
-# per-account memory of the watch loop: when we last fetched, and the next
-# reset that fetch announced — the two facts idle_since() needs
-LAST_FETCH_AT: dict[str, float] = {}
-LAST_RESET: dict[str, datetime | None] = {}
-FORCE_FETCH: set[str] = set()  # labels whose next cycle must ask (r pressed)
-
-
-async def fetch_all_watch_async(
-    credentials: list[tuple[Path, str]],
-    terminal_accounts: dict,
-    credential_tokens: dict,
-    now: datetime,
-    trace: bool,
-) -> dict[str, tuple[dict | None, bool, int]]:
-    """Fetch usage for all credentials sequentially, respecting cache."""
-    results = {}
-
-    async with httpx.AsyncClient(limits=HTTP_LIMITS, timeout=HTTP_TIMEOUT) as client:
-        for cred_path, _ in credentials:
-            label = str(cred_path)
-            alias = get_alias_from_label(label)
-            if cached := terminal_cached_usage(label, alias, terminal_accounts, now):
-                results[label] = (cached, True, EXIT_OK)
-                continue
-
-            # Refresh token if needed (sync - local file operation)
-            refreshed_token = refresh_token_if_needed(cred_path)
-            if refreshed_token:
-                credential_tokens[label] = refreshed_token
-                LOGGER.debug("%s: token refreshed", label)
-            else:
-                file_token = get_token_from_file(cred_path)
-                if file_token and file_token != credential_tokens.get(label):
-                    credential_tokens[label] = file_token
-                    LOGGER.debug("%s: token reloaded from file", label)
-
-            token = credential_tokens.get(label)
-            if not token:
-                LOGGER.warning("%s: no valid token", label)
-                continue
-
-            state, pooled = pooled_usage(alias)
-            if state == "fresh":
-                LAST_FETCH_AT[label] = float(pooled.get("fetched_at") or datetime.now(timezone.utc).timestamp())
-                results[label] = (pooled, False, EXIT_OK)
-                continue
-            if label not in FORCE_FETCH and idle_since(LAST_FETCH_AT.get(label), LAST_RESET.get(label)):
-                if idle := idle_usage(alias):
-                    results[label] = (idle, True, EXIT_OK)
-                    continue
-            code, data = await info_usage_single_async(client, token, label, trace)
-            if code == EXIT_OK and data:
-                write_shared_usage_cache(alias, data)
-                LAST_FETCH_AT[label] = datetime.now(timezone.utc).timestamp()
-                LAST_RESET[label] = get_earliest_reset(data)
-                results[label] = (data, False, code)
-            elif stale := stale_usage(alias):
-                results[label] = (stale, True, EXIT_OK)
-            else:
-                results[label] = (None, False, code)
-
-    return results
-
-
 def handle_notifications(
     label: str,
     max_util: int,
@@ -3397,6 +3390,7 @@ def handle_notifications(
     """Handle threshold and full quota notifications. Returns list of notification tuples."""
     messages = []
     account = get_alias_from_label(label)
+    shown = display_alias(label)  # the on-screen line; payloads keep the store key
     timestamp = timestamp_now()
     tier = get_account_tier_label(profile)
 
@@ -3440,7 +3434,7 @@ def handle_notifications(
             notifier,
         )
         notified_threshold[label] = True
-        messages.append(("threshold", account, {**context, "threshold": threshold}))
+        messages.append(("threshold", shown, {**context, "threshold": threshold}))
     elif max_util < threshold and label in notified_threshold:
         del notified_threshold[label]
 
@@ -3452,7 +3446,7 @@ def handle_notifications(
             notifier,
         )
         notified_full[label] = True
-        messages.append(("full", account, context))
+        messages.append(("full", shown, context))
     elif max_util < 100 and label in notified_full:
         del notified_full[label]
 
@@ -3656,8 +3650,6 @@ def get_sub_note(profile: dict | None, now: datetime) -> str:
         status = org.get("subscription_status") or ""
         if status and status != "active":
             return f"sub {status}"
-        if not status:
-            return ""
     access = get_access_end(profile, now)
     return access[1] if access else ""
 
@@ -3665,6 +3657,28 @@ def get_sub_note(profile: dict | None, now: datetime) -> str:
 def primary_tz():
     """The display timezone: first CCPACE_TZ zone, else the local zone."""
     return DISPLAY_TZS[0][0]
+
+
+def display_zone():
+    """primary_tz() with local time as a real zone (TZ, else /etc/localtime),
+    for clocks whose tzinfo formats other instants: astimezone() alone pins
+    today's offset, an hour off across a DST change. None when unreadable,
+    which astimezone() takes as that fixed local offset."""
+    return primary_tz() or _local_zone(os.getenv("TZ") or "")
+
+
+@functools.lru_cache(maxsize=4)
+def _local_zone(tz_env: str):
+    from zoneinfo import ZoneInfo
+
+    name = tz_env.removeprefix(":")
+    try:
+        if name and not name.startswith("/"):
+            return ZoneInfo(name)
+        with open(name or "/etc/localtime", "rb") as stream:
+            return ZoneInfo.from_file(stream)
+    except (OSError, ValueError, KeyError):  # KeyError: ZoneInfoNotFoundError
+        return None
 
 
 def format_reset_local(dt: datetime | None) -> str:
@@ -3837,6 +3851,56 @@ def handle_pace_notifications(
         armed[w["name"]] = reset_iso
 
 
+def handle_grant_notifications(
+    label: str,
+    data: dict,
+    notified_grants: dict,
+    notifier: str | None,
+    profile: dict | None = None,
+) -> None:
+    """Notify when an unused limit-reset grant nears its end: once inside
+    GRANT_WARN_SEC, once more inside GRANT_URGENT_SEC.
+
+    Driven by the clock, not by a fresh fetch. A grant ends while the account
+    sits idle, and idle is exactly when ccpace serves the cache. Once per
+    grant and stage per run: a grant that is spent or ends drops out of
+    live_grants, so nothing fires for it again.
+    """
+    now = datetime.now(timezone.utc)
+    account = get_alias_from_label(label)
+    armed = notified_grants.setdefault(label, set())
+    seven = data.get("seven_day") or {}
+
+    for grant in live_grants(data, now):
+        left = (grant["ends_dt"] - now).total_seconds()
+        if left > GRANT_WARN_SEC:
+            continue
+        stage = "urgent" if left <= GRANT_URGENT_SEC else "warn"
+        ends_iso = grant["ends_dt"].isoformat()
+        key = (str(grant.get("id") or ""), ends_iso, stage)
+        if key in armed:
+            continue
+        send_notification(
+            "grant",
+            account,
+            {
+                "timestamp": timestamp_now(),
+                "tier": get_account_tier_label(profile),
+                "window": "reset",
+                "utilization": int(seven.get("utilization", 0) or 0),
+                "reset_at": ends_iso,
+                "reset_time": format_reset_local(grant["ends_dt"]),
+                "stage": stage,
+                "grant_id": grant.get("id"),
+                "grant_label": grant.get("label"),
+                "resets_left": int(grant.get("resets_left") or 0),
+                "clears": grant_clears_text(data, grant),
+            },
+            notifier,
+        )
+        armed.add(key)
+
+
 def rotate_usage_log(log_file: Path) -> None:
     """32 MiB cap, single .1 backup, mkdir lock — statusline's contract
     exactly, so either writer can rotate without eating the other's
@@ -3847,10 +3911,16 @@ def rotate_usage_log(log_file: Path) -> None:
         lock = Path(str(log_file) + ".rotate.lock")
         try:
             lock.mkdir()
-        except OSError:
-            return  # someone else is rotating
+        except FileExistsError:
+            # someone else is rotating, or died at it: the next one rotates
+            if time.time() - lock.stat().st_mtime >= 60:
+                lock.rmdir()
+            return
         try:
-            log_file.replace(Path(str(log_file) + ".1"))
+            # Measured again under the lock: another writer may have rotated
+            # since, and moving its new log over .1 would lose the history.
+            if log_file.stat().st_size >= USAGE_LOG_MAX_BYTES:
+                log_file.replace(Path(str(log_file) + ".1"))
         finally:
             lock.rmdir()
     except OSError:
@@ -3860,19 +3930,18 @@ def rotate_usage_log(log_file: Path) -> None:
 def log_usage_jsonl(
     label: str,
     usage: dict,
-    cached: bool,
+    at: int,
     log_dir: Path | None = None,
     account: dict | None = None,
 ) -> None:
-    """Append a store-v1 "usage" record (docs/data.md).
+    """Append a store-v1 "usage" record (docs/data.md), dated `at`: when the
+    reading was taken, not when ccpace found it.
 
-    The shape is claude-code-statusline's record — typed, epoch
-    timestamp, raw API sections verbatim — so both tools share one
-    history. Terminal weekly snapshots and idle responses are not logged:
-    the log records observations, not echoes.
+    The shape is claude-code-statusline's record — typed, epoch timestamp, raw
+    sections verbatim — so both tools share one history. Only
+    adopt_claude_reading logs: a reading served from the store is already in
+    it, and the log records observations, not echoes.
     """
-    if cached or usage.get("_from_shared_cache"):
-        return
     target = log_dir if log_dir else account_dir(get_alias_from_label(label))
     try:
         target.mkdir(parents=True, exist_ok=True)
@@ -3883,7 +3952,7 @@ def log_usage_jsonl(
     org = (account or {}).get("organization") or {}
     entry = {
         "type": "usage",
-        "timestamp": int(datetime.now(timezone.utc).timestamp()),
+        "timestamp": at,
         "source": f"{PROG}/{__version__}",
         "session_id": None,
         "user": {
@@ -3918,67 +3987,6 @@ def log_usage_jsonl(
             f.write(json.dumps(entry, separators=(",", ":")) + "\n")
     except OSError as e:
         LOGGER.debug("failed to write usage log: %s", e)
-
-
-def terminal_cached_usage(
-    label: str,
-    alias: str,
-    terminal_accounts: dict,
-    now: datetime,
-) -> dict | None:
-    """A terminal snapshot, unless the human or a cooperating writer moved it.
-
-    Manual refresh always evicts the snapshot. Before serving it, read the
-    shared pool at any age: statusline may have published a newer response
-    after paid usage was enabled or a support-side reset changed the account.
-    An optimization may skip a request; it may never hide newer evidence.
-    """
-    if label not in terminal_accounts:
-        return None
-    if label in FORCE_FETCH:
-        terminal_accounts.pop(label, None)
-        return None
-
-    cached_data, cached_reset = terminal_accounts[label]
-    shared = read_shared_usage_cache(alias, max_age=None)
-    cached_at = int(cached_data.get("fetched_at", 0) or 0)
-    shared_at = int((shared or {}).get("fetched_at", 0) or 0)
-    if shared and shared_at > cached_at:
-        if account_is_terminal(shared):
-            terminal_accounts[label] = (shared, terminal_reset(shared))
-        else:
-            terminal_accounts.pop(label, None)
-        LAST_FETCH_AT[label] = float(shared_at)
-        LAST_RESET[label] = get_earliest_reset(shared)
-        LOGGER.debug("%s: newer shared cache replaced terminal snapshot", label)
-        return shared
-
-    if cached_reset is not None and now < cached_reset:
-        LOGGER.debug("%s: weekly pool terminal until reset", label)
-        return cached_data
-
-    LOGGER.debug("%s: terminal reset reached, refreshing", label)
-    terminal_accounts.pop(label, None)
-    return None
-
-
-def update_terminal_cache(
-    label: str,
-    data: dict,
-    terminal_accounts: dict,
-) -> None:
-    """Cache only an aggregate weekly wall with no paid path around it."""
-    if not account_is_terminal(data):
-        terminal_accounts.pop(label, None)
-        return
-    reset_time = terminal_reset(data)
-    if reset_time:
-        terminal_accounts[label] = (data, reset_time)
-        LOGGER.debug(
-            "%s: weekly pool terminal until %s",
-            label,
-            reset_time.astimezone().strftime("%m/%d %H:%M:%S"),
-        )
 
 
 def jittered(interval: int) -> int:
@@ -4137,74 +4145,52 @@ def print_watch_footer(
             secs = int((earliest_global_reset - now).total_seconds())
             if 0 < secs < interval:
                 sleep_time = secs + RESET_POLL_GRACE
-        # a failed account is shown stale until the next tick; the tick IS
-        # the retry (bounded by the interval, whatever Retry-After said)
         return countdown_sleep(
             sleep_time, earliest_global_reset, reset_account=earliest_reset_account
         )
 
 
 def info_usage_watch(
-    credentials: list[tuple[Path, str]],
+    logins: list[ClaudeLogin],
     threshold: int,
     interval: int,
     notifier: str | None,
     log_dir: Path | None = None,
-    trace: bool = False,
     no_log: bool = False,
+    codex_sources: Any = (),
 ) -> int:
-    """Watch mode: monitor usage and notify on threshold/reset."""
-    # Watch mode requires interactive terminal
-    if not sys.stdout.isatty():
+    """Watch mode: redraw the bars and notify on threshold, pace and reset.
+
+    Claude is read from local files every LOCAL_READ_SEC. `interval` paces the
+    providers that take a request; each source holds itself to it.
+
+    Codex accounts are drawn after the Claude blocks each cycle, display
+    only: their alerts belong to the calendar's journal, not this loop."""
+    # Both ends must be a terminal: the frames need stdout, and the 1 s key
+    # poll is also the loop's sleep, which returns at once without a tty stdin.
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
         LOGGER.error("watch mode requires interactive terminal (not a pipe/redirect)")
         return EXIT_USAGE
 
     interval = max(MIN_WATCH_INTERVAL, interval)
+    cycle = min(interval, LOCAL_READ_SEC) if logins else jittered(interval)
     use_color = supports_color()
     notified_threshold = {}
     notified_full = {}
     notified_pace = {}
-    terminal_accounts = {}
-    credential_tokens = {str(path): token for path, token in credentials}
+    notified_grants: dict[str, set] = {}
     previous_data = {}
-    fail_backoff = 0  # exponential, resets on any successful cycle
-
-    # Profiles carry the org uuid and subscription dates; the 24h shared
-    # cache is fine for those. The tier chip does NOT wait on them: it is
-    # overlaid from the credentials file every cycle (the CLI keeps
-    # rateLimitTier there), so a 5x -> 20x upgrade shows on the next frame
-    # with zero extra requests. Only a MISSING profile is retried.
-    LOGGER.debug("fetching account profiles...")
-    raw_profiles: dict[str, dict | None] = asyncio.run(
-        fetch_all_profiles_async(credentials)
-    )
-    last_profile_attempt = datetime.now(timezone.utc)
-
-    def with_credential_tiers(profiles: dict) -> dict[str, dict | None]:
-        return {
-            str(path): profile_with_credential_tier(profiles.get(str(path)), path)
-            for path, _ in credentials
-        }
-
-    account_profiles = with_credential_tiers(raw_profiles)
-
-    def sort_by_tier(creds):
-        # tier (20x > 5x > max > pro), then alias name
-        return sorted(
-            creds,
-            key=lambda c: (
-                get_account_tier_sort_key(account_profiles.get(str(c[0]))),
-                get_alias_from_label(str(c[0])).lower(),
-            ),
-        )
-
-    credentials = sort_by_tier(credentials)
+    seen: dict[str, tuple] = {}  # which reading each account last showed
+    force = False
 
     # config is not state: say it once, then let the frames speak
-    config_line = (
-        f"watching {len(credentials)} account(s)"
-        f" | interval {interval}s | threshold {threshold}% | r=refresh q=quit"
+    watching = (
+        "watching accounts including Sub2API"
+        if any(getattr(s, "streams_accounts", False) for s in codex_sources)
+        else f"watching {len(logins) + len(codex_sources)} account(s)"
     )
+    paced = f" | providers every {interval}s" if codex_sources else ""
+    config_line = f"{watching}{paced} | threshold {threshold}% | r=refresh q=quit"
     if use_color:
         print(f"{DIM}{config_line}{RESET}")
     else:
@@ -4225,85 +4211,49 @@ def info_usage_watch(
             earliest_reset_account = None
             success_count = 0
             notification_messages = []
-
-            # A profile that never landed (throttled/offline at start) is
-            # retried on a slow cadence; a landed one is good for its TTL.
-            # The tier overlay re-reads the credentials file every cycle.
-            missing = [c for c in credentials if raw_profiles.get(str(c[0])) is None]
-            if missing and (now - last_profile_attempt).total_seconds() >= PROFILE_RETRY_SEC:
-                raw_profiles.update(asyncio.run(fetch_all_profiles_async(missing)))
-                last_profile_attempt = now
-            account_profiles = with_credential_tiers(raw_profiles)
-            credentials = sort_by_tier(credentials)
-
-            # Fetch all credentials concurrently
-            if len(credentials) > 1:
-                fetch_results = asyncio.run(
-                    fetch_all_watch_async(
-                        credentials,
-                        terminal_accounts,
-                        credential_tokens,
-                        now,
-                        trace,
-                    )
-                )
-            else:
-                # Single credential - use sync
-                cred_path, _ = credentials[0]
-                label = str(cred_path)
-                data, used_cache, code = fetch_or_use_cache(
-                    label,
-                    cred_path,
-                    terminal_accounts,
-                    credential_tokens,
-                    now,
-                    trace,
-                )
-                fetch_results = {label: (data, used_cache, code)}
-
             failed_accounts = []
 
-            for cred_path, _ in credentials:
-                label = str(cred_path)
-                data, used_cache, code = fetch_results.get(label, (None, False, EXIT_RUNTIME))
+            state = claude_state() if logins else {}
+            profiles = {
+                str(login.path): claude_profile(login, state, save=not no_log) for login in logins
+            }
+            # tier (20x > 5x > max > pro), then alias name
+            logins = sorted(
+                logins,
+                key=lambda login: (
+                    get_account_tier_sort_key(profiles[str(login.path)]),
+                    get_alias_from_label(str(login.path)).lower(),
+                ),
+            )
 
-                if code != EXIT_OK:
-                    all_terminal = False
-                    failed_accounts.append(display_alias(label))
-                    continue
-
+            for login in logins:
+                label = str(login.path)
+                profile = profiles[label]
+                data = claude_usage(login, state, profile, log_dir, save=not no_log)
                 if not data:
                     all_terminal = False
+                    failed_accounts.append(f"{display_alias(label)} ({NO_READING})")
                     continue
-
                 success_count += 1
+                data = settled(data, now)
+                reading = (data.get("fetched_at"), data.get("detail_at"))
+                moved = seen.get(label) != reading
+                seen[label] = reading
 
                 prev_data = previous_data.get(label)
-                profile = account_profiles.get(label)
-                if not used_cache:
-                    attach_prepaid(data, profile, credential_tokens.get(label), label)
-                format_usage_display(
-                    data, label, prev_data, profile, used_cache, log_dir
-                )
-
-                if not no_log:
-                    log_usage_jsonl(
-                        label, data, used_cache, log_dir, account_profiles.get(label)
-                    )
-
-                if not used_cache:
+                format_usage_display(data, label, prev_data, profile, log_dir)
+                if moved:
                     previous_data[label] = data
 
                 # Threshold/full notices are limit-specific. Terminal ACCOUNT
                 # state is narrower: only the aggregate week with no paid path
-                # can make the whole payload immutable until reset.
+                # stops the account until its reset.
                 max_util = get_max_utilization(data, include_model_specific=True)
                 terminal = account_is_terminal(data)
                 if terminal:
                     terminal_count += 1
                 else:
                     all_terminal = False
-                update_terminal_cache(label, data, terminal_accounts)
 
                 msgs = handle_notifications(
                     label,
@@ -4317,11 +4267,14 @@ def info_usage_watch(
                 )
                 notification_messages.extend(msgs)
 
-                if not used_cache:
+                if moved:
                     handle_delta_notification(label, data, prev_data, notifier, profile)
                     handle_pace_notifications(
                         label, data, notified_pace, notifier, profile
                     )
+                handle_grant_notifications(
+                    label, data, notified_grants, notifier, profile
+                )
 
                 reset_time = terminal_reset(data) if terminal else get_earliest_reset(data)
                 if reset_time and (
@@ -4329,6 +4282,25 @@ def info_usage_watch(
                 ):
                     earliest_global_reset = reset_time
                     earliest_reset_account = display_alias(label)
+
+            for source in codex_sources:
+                for snapshot in source.load(force):
+                    format_meter_block(snapshot, now)
+                    all_terminal = False
+                    label = (f"{snapshot.provider_label} #{snapshot.managed.id}"
+                             if snapshot.managed else snapshot.provider)
+                    if snapshot.error and not snapshot.meters:
+                        failed_accounts.append(f"{label} {snapshot.account}")
+                        continue
+                    success_count += 1
+                    for meter in snapshot.meters:
+                        if meter.timed and meter.reset > now.timestamp():
+                            reset_time = datetime.fromtimestamp(meter.reset, timezone.utc)
+                            if not earliest_global_reset or reset_time < earliest_global_reset:
+                                earliest_global_reset = reset_time
+                                earliest_reset_account = f"{label} {snapshot.account}"
+                if error := getattr(source, "error", ""):
+                    failed_accounts.append(error)
 
             if notification_messages:
                 print()
@@ -4353,50 +4325,26 @@ def info_usage_watch(
                     print(f"{symbol} Failed: {failed_str}")
 
             if success_count == 0:
-                # Nothing to show: doubling local backoff
-                # from BACKOFF_BASE_SEC, stretched to a Retry-After when the
-                # API sent one, but never past the poll interval — the next
-                # tick is the retry, and one request per tick cannot hurt.
-                fail_backoff = min(interval, (fail_backoff * 2) or BACKOFF_BASE_SEC)
-                aliases = [get_alias_from_label(str(p)) for p, _ in credentials]
-                fails = [f for a in aliases if (f := last_fetch_failure(a))]
-                asked = [f["retry_after"] for f in fails if f.get("retry_after")]
-                wait = min(interval, max([fail_backoff, *asked]))
-                codes = {f.get("code") for f in fails}
-                why = (
-                    "rate limited (429)"
-                    if codes == {"429"}
-                    else "check network/credentials"
-                )
-                left = format_duration(wait) if wait >= 60 else f"{wait}s"
+                # Nothing to show yet; looking again costs nothing.
                 print()
-                msg = f"All accounts failed - {why} (retry in {left})"
-                print(f"{RED}{msg}{RESET}" if use_color else msg)
-                if countdown_sleep(wait, None) == "quit":
-                    break
-                continue
-            fail_backoff = 0
-
-            footer_status = print_watch_footer(
-                all_terminal,
-                earliest_global_reset,
-                earliest_reset_account,
-                terminal_count,
-                len(credentials),
-                jittered(interval),
-                notifier,
-                notified_threshold,
-                notified_full,
-                use_color,
-            )
-            if footer_status == "quit":
+                status = countdown_sleep(cycle, None)
+            else:
+                status = print_watch_footer(
+                    all_terminal,
+                    earliest_global_reset,
+                    earliest_reset_account,
+                    terminal_count,
+                    len(logins),
+                    cycle,
+                    notifier,
+                    notified_threshold,
+                    notified_full,
+                    use_color,
+                )
+            if status == "quit":
                 break
-            # `r` is the human saying "ask now": the next cycle skips the
-            # idle gate (the pool's 60 s freshness still holds — that IS a
-            # fetch someone just made)
-            FORCE_FETCH.clear()
-            if footer_status == "refresh":
-                FORCE_FETCH.update(str(p) for p, _ in credentials)
+            # `r` is the human saying "ask now": providers skip their pacing
+            force = status == "refresh"
 
     except KeyboardInterrupt:
         pass
@@ -4423,36 +4371,42 @@ def build_parser() -> argparse.ArgumentParser:
         dest="files",
         nargs="+",
         metavar="PATH",
-        help="credential file(s) (globs ok: -f ~/.claude/.credentials*.json); "
-        "default: discover ~/.claude/.credentials*.json",
+        help="select Claude or Codex auth files by contents (repeatable; globs ok); "
+        "explicit file options disable automatic account discovery",
     )
     p.add_argument(
-        "-w", "--watch", action="store_true", help="alias for the interactive calendar"
+        "-w", "--watch", action="store_true", help="live bars, r=refresh q=quit"
     )
     p.add_argument(
         "--calendar", nargs="?", const="calendar", choices=("calendar", "grid", "timeline"),
-        metavar="VIEW", help="interactive usage calendar (implies watch; old layout names are aliases)",
+        metavar="VIEW", help="interactive calendar (old layout names are aliases)",
+    )
+    p.add_argument(
+        "--accounts", action="store_true", help="interactive accounts overview"
     )
     p.add_argument(
         "--demo", nargs="?", const="mixed",
-        choices=("mixed", "weekly", "scoped", "stale", "cold", "reset", "credits", "rebase", "weekly-only"),
-        help="calendar with synthetic data; no credentials, network, writes, or notifications",
+        choices=("mixed", "weekly", "scoped", "stale", "cold", "reset", "credits", "rebase", "weekly-only", "fleet"),
+        help="synthetic accounts (the glance, or the calendar with --calendar/--accounts); "
+        "no credentials, network, writes, or notifications",
     )
     p.add_argument("--theme", choices=("spectrum", "quiet", "paper"),
                    help="calendar palette (env CCPACE_THEME)")
-    p.add_argument("--provider", choices=("all", "claude", "codex"), default="all",
-                   help="provider filter (default: all)")
+    p.add_argument("--provider", choices=("all", "claude", "codex", "sub2api"), default="all",
+                   help="provider filter (default: all local accounts)")
+    p.add_argument("--sub2api", action="store_true",
+                   help="also load managed Codex accounts from the scoped Sub2API key")
     p.add_argument("--codex-file", dest="codex_files", type=Path, action="append", nargs="+", metavar="PATH",
-                   help="Codex OAuth auth JSON file(s); default CODEX_HOME/auth*.json")
-    p.add_argument("--once", action="store_true", help="print one snapshot and exit")
+                   help="select only these Codex OAuth files; default: valid CODEX_HOME/auth.json only")
+    p.add_argument("--once", action="store_true", help="print one glance and exit (the default)")
     p.add_argument("--json", action="store_true", help="provider-aware account snapshots as JSON")
     p.add_argument(
         "--interval",
         type=int,
         default=DEFAULT_WATCH_INTERVAL,
         metavar="SEC",
-        help=f"watch poll interval (default {DEFAULT_WATCH_INTERVAL}s, min "
-        f"{MIN_WATCH_INTERVAL}s, +/-10%% jitter; env CCPACE_INTERVAL)",
+        help=f"how often to ask Codex and Sub2API (default {DEFAULT_WATCH_INTERVAL}s, min "
+        f"{MIN_WATCH_INTERVAL}s; env CCPACE_INTERVAL). Claude takes no request",
     )
     p.add_argument(
         "--threshold",
@@ -4490,8 +4444,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-log", action="store_true", help="do not write usage samples"
     )
-    p.add_argument("--profile", action="store_true", help="show account profile JSON")
-    p.add_argument("--hello", action="store_true", help="API health check (no auth)")
+    p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="first have Claude Code take a fresh reading: runs its own /usage "
+        f"(no model call), at most once per {REFRESH_EVERY_SEC // 60} min per account",
+    )
+    p.add_argument("--profile", action="store_true", help="show the local account profile JSON")
     p.add_argument(
         "--raw", dest="raw", action="store_true", help="legacy Claude usage JSON (use --json for all providers)"
     )
@@ -4503,10 +4462,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="count",
         default=0,
-        help="increase verbosity (-v debug, -vv HTTP trace)",
+        help="increase verbosity (-v debug, -vv HTTP transport)",
     )
     p.add_argument("-V", "--version", action="version", version=f"{PROG} {__version__}")
     return p
+
+
+def refresh_claude(fleet: Any, wanted: bool) -> None:
+    """`--refresh`: one ask per Claude account in the fleet, with the reason
+    said out loud when it did not happen."""
+    if not wanted:
+        return
+    for source in getattr(fleet, "sources", []):
+        for login in getattr(source, "logins", []):
+            if note := refresh_through_claude(login):
+                LOGGER.warning("refresh: %s", note)
 
 
 def env_int(name: str, fallback: int) -> int:
@@ -4523,12 +4493,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(args.quiet, args.verbose)
     signal.signal(signal.SIGINT, lambda *_: sys.exit(EXIT_INTERRUPT))
+    # an exception, not the default kill: the watch's key poll restores the
+    # terminal from cbreak in its finally
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
 
-    if (args.calendar or args.demo or args.watch) and (args.hello or args.raw or args.profile):
-        parser.error("--calendar/--demo cannot be combined with --hello, --raw, or --profile")
-    if args.hello:
-        return info_hello()
-
+    tui = bool(args.calendar or args.accounts)
+    if args.provider == "sub2api" and (args.files or args.codex_files):
+        parser.error("use --sub2api to combine Sub2API with local auth files")
+    if args.sub2api and args.provider in ("claude", "codex"):
+        parser.error("--sub2api combines managed accounts with the default provider selection")
+    if (tui or args.demo or args.watch) and (args.raw or args.profile):
+        parser.error(
+            "--watch/--calendar/--accounts/--demo cannot be combined with --raw or --profile"
+        )
+    if args.refresh and (args.demo or args.provider in ("codex", "sub2api")):
+        parser.error("--refresh asks Claude Code; it needs a live Claude account")
+    if args.watch and args.demo:
+        parser.error("--watch reads live accounts; use --calendar --demo for an interactive demo")
     cred_files = None
     if args.files:
         flattened = []
@@ -4552,11 +4533,8 @@ def main(argv: list[str] | None = None) -> int:
     notifier = args.notifier or os.getenv("CCPACE_NOTIFIER")
 
     log_dir = Path(args.log_dir).expanduser() if args.log_dir else None
-    trace = args.verbose >= 2
 
-    interactive = not (args.once or args.json or args.raw or args.profile) and (
-        bool(args.calendar or args.demo or args.watch) or (sys.stdin.isatty() and sys.stdout.isatty()))
-    if interactive:
+    if tui and not (args.once or args.json):
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             LOGGER.error("calendar requires an interactive terminal")
             return EXIT_USAGE
@@ -4573,40 +4551,73 @@ def main(argv: list[str] | None = None) -> int:
             source = DemoSource(args.demo)
         else:
             source = build_source(args, notifier)
+            refresh_claude(source, args.refresh)
             if not source.sources:
                 LOGGER.error("no accounts found; sign in with Claude/Codex or pass --codex-file PATH")
                 return EXIT_RUNTIME
         theme = args.theme or os.getenv("CCPACE_THEME")
         if theme and theme not in ("spectrum", "quiet", "paper"):
             parser.error("CCPACE_THEME must be spectrum, quiet, or paper")
-        CalendarApp(source, theme=theme).run()
+        CalendarApp(source, theme=theme, view="accounts" if args.accounts else "calendar").run()
         return EXIT_OK
 
-    if args.json or args.once or args.codex_files or args.provider == "codex" or (args.provider == "all" and not args.raw and not args.profile):
+    if args.json:
         sys.modules.setdefault("ccpace", sys.modules[__name__])
         from ccpace_calendar import DemoSource
         from ccpace_providers import build_source, snapshot_json
         source = DemoSource(args.demo) if args.demo else build_source(args, notify=False)
+        refresh_claude(source, args.refresh)
         snapshots = source.load()
-        if args.json:
-            print(json.dumps({"schema": 1, "accounts": [snapshot_json(s, source.now) for s in snapshots]}))
-        else:
-            for snapshot in snapshots:
-                print(f"{snapshot.provider.title()} / {snapshot.account} / {snapshot.tier}")
-                for meter in snapshot.meters:
-                    used = f"{meter.used:g}% used" if meter.used is not None else "unavailable"
-                    reset = datetime.fromtimestamp(meter.reset, source.now.tzinfo).strftime("%a %H:%M") if meter.reset is not None else "no active window" if meter.state == "inactive" else "unavailable"
-                    print(f"  {meter.name}: {used}; reset {reset}")
-                if snapshot.error:
-                    print(f"  {snapshot.error}")
+        result = {"schema": 1, "accounts": [snapshot_json(s, source.now) for s in snapshots]}
+        if errors := getattr(source, "errors", []):
+            result["errors"] = errors
+        print(json.dumps(result))
         return EXIT_OK if snapshots and any(not s.error for s in snapshots) else EXIT_RUNTIME
 
-    credentials = get_all_credentials(cred_files, explicit_file)
+    if not (args.raw or args.profile):
+        # The glance (bare, --once) and the live bars (--watch): plain ANSI,
+        # no Textual. Discovery and -f routing are the calendar's.
+        sys.modules.setdefault("ccpace", sys.modules[__name__])
+        from ccpace_calendar import DemoSource, LiveSource
+        from ccpace_providers import build_source
+        if args.demo:
+            return info_demo(DemoSource(args.demo))
+        fleet = build_source(args, notify=False)
+        refresh_claude(fleet, args.refresh)
+        claude = next((s.logins for s in fleet.sources if isinstance(s, LiveSource)), [])
+        codex = [s for s in fleet.sources if not isinstance(s, LiveSource)]
+        if not claude and not codex:
+            LOGGER.error("no accounts found; sign in with Claude/Codex or pass -f PATH")
+            return EXIT_RUNTIME
+        if args.watch and not args.once:
+            return info_usage_watch(
+                claude,
+                env_int("CCPACE_THRESHOLD", args.threshold),
+                env_int("CCPACE_INTERVAL", args.interval),
+                notifier,
+                log_dir,
+                no_log=args.no_log,
+                codex_sources=codex,
+            )
+        return info_usage(claude, False, log_dir, args.no_log, codex_sources=codex)
 
+    claude_only = "--raw and --profile support Claude accounts only; use --json or --once for Codex"
+    if args.codex_files or args.provider in ("codex", "sub2api") or args.sub2api:
+        parser.error(claude_only)
+    if explicit_file:
+        sys.modules.setdefault("ccpace", sys.modules[__name__])
+        from ccpace_providers import selected_auth_files
+        cred_files, codex_paths = selected_auth_files(cred_files)
+        if codex_paths:
+            parser.error(claude_only)
+    logins = claude_logins(cred_files, explicit_file)
     if args.profile:
-        return info_profile(credentials)
-
-    return info_usage(credentials, args.raw, trace, log_dir, args.no_log)
+        return info_profile(logins)
+    if args.refresh:
+        for login in logins:
+            if note := refresh_through_claude(login):
+                LOGGER.warning("refresh: %s", note)
+    return info_usage(logins, args.raw, log_dir, args.no_log)
 
 
 if __name__ == "__main__":

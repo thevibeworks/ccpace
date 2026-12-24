@@ -89,6 +89,20 @@ the PREDICTION is where your own behaviour takes you. Tagged `on your
 pattern` when the learned weekday walk spoke, `at this pace` when it was
 linear, so the reader always knows which model answered.
 
+A limit reset changes what a wall is. claude.ai hands out grants with end
+dates. One that is alive at the 7d wall turns `then hard stop until reset`
+into `a limit reset clears it (1 left, until Tue 15 20:59)`. One that ends
+before the wall is named, because it is gone by then. A spent week with a
+spendable grant adds `a limit reset clears it now`. The cheapest grant that
+clears a wall is the one named: a model-only reset before a full one,
+because the full one is also worth the account's wall later. A 5h cap is
+never offered a reset, since it lifts within hours. A grant inside 48 h of
+its end is a `!` row of its own, `limit reset expires ~Tue 15 20:59 unused,
+11h 1m before 7d reset · clears 7d 24%, fable 13%`. What it would hand back
+is lost at a known time, so that row is a wall too. Every other grant sits on one dim
+line, `resets: 7d ×1 until Tue 15 20:59 · fable ×3 until Mar 9`. ccpace
+reads grants and never spends one.
+
 `~6 awake` is the runway with the nights taken out. Claude Code can work
 around the clock; you cannot, and a ration that divides the pool across
 windows you sleep through asks you to hit a number lower than the one you
@@ -120,7 +134,7 @@ A 5h cap is not a weekly cap. Its quota row says `cap`, never the occasional
 endpoint value `101%`; the reset is the useful fact once the counter binds.
 The wall row keeps the weekly pool beside it: `5h capped · 47% of 7d left · back
 @Tue 2 04:00`. Claude Code may offer `/low-priority` there, but that gated
-offer and its allowance are absent from `/api/oauth/usage`; this surface
+offer and its allowance are absent from the usage reading; this surface
 states the two counters it can prove and does not impersonate session state.
 
 ## Notifications
@@ -135,30 +149,24 @@ climbs inside one window remain two events.
 
 ## Provenance on the rule
 
-`(cached)` the aggregate weekly pool is spent and no paid path exists,
-so this payload cannot move before its 7d reset · `(stale 12m · !429)`
-last fetch failed, numbers this old · `(idle 12m)` Claude Code did nothing
-since, so nothing was asked. A manual refresh or a newer shared cache always
-breaks `(cached)`. Never a blank block: the last cache beats an empty frame.
+`(idle 2h 5m)`: no Claude Code session has heard from the API since these
+numbers. `~2d 7h` in the pace column: this per-model limit was last read then,
+and no advice is built on it past an hour. `(stale 12m · !)` on a Codex block:
+its last request failed. Never a blank block: the last reading beats an empty
+frame. A window whose reset has passed reads `no session`, not its last number.
 
 ## Requests
 
-Ask only when the answer can have changed.
+None to Anthropic, and no use of a Claude token. The best request is the one we
+never make.
 
-- Pool first: a `usage.cache` younger than 60 s — anyone's — is the fetch.
-- Idle gate (watch): fetched before, no reset passed, no Claude Code
-  activity since (`history.jsonl`, statusline session state — across every
-  container sharing `~/.claude`) → no request; `r` overrides.
-- Reset boundaries wake the loop; the poll interval (15 min ± 10%) is the
-  ceiling, not the metronome.
-- A 5h or model-scoped cap never freezes the account: lower-priority service
-  or another model can keep moving the weekly counters.
-- Only 7d at cap with no paid path is terminal until reset. Even then, `r`
-  and a newer cache from statusline take precedence over the optimization.
-- Failure: last cache + badge, retry next tick; never a lockout, never
-  `usage.err` (that file is the statusline's).
-- Profile 24 h (tier comes from the credentials file); prepaid 1 h and
-  only when credits were ever enabled.
+- Claude is local files: the shared store, and the reading Claude Code keeps in
+  `.claude.json`. Read again every 60 s.
+- `--refresh` is the last resort. Claude Code runs its own `/usage`, as itself.
+  A person asks for it; no timer does. One ask per account per 5 minutes across
+  every process on the store, and a failure keeps the claim.
+- Codex and Sub2API: once per interval however often a view redraws, failures
+  included. `r` or a window reset makes them due. Processes share the answer.
 
 ## Words
 

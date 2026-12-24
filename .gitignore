@@ -3,5 +3,8 @@ __pycache__/
 dist/
 .venv/
 .pypirc
+.env
+.env.*
+!.env.example
 .pytest_cache/
 .ruff_cache/

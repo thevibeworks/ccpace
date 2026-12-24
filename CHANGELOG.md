@@ -1,5 +1,113 @@
 # Changelog
 
+## v0.11.0 - No requests to Anthropic (2026-12-24)
+
+**Upgrade if you run any older ccpace: it could sign you out of Claude Code.**
+ccpace refreshed Claude Code's login itself when the token was about to expire.
+The refresh token changes on every use. Claude Code guards that with a lock and
+a second look at the file; ccpace had neither, so when both refreshed at once, or
+ccpace's write was lost, Claude Code was left with a spent token and asked you to
+sign in again. That code is deleted. ccpace no longer writes a credentials file or
+uses a Claude token for anything.
+
+- **Claude usage takes no request.** 5h and 7d come from the store
+  claude-code-statusline (v0.42+) keeps from what Claude Code hands it with every
+  response. Per-model limits, extra usage, plan and account come from what Claude
+  Code keeps on disk. The newest reading for an account is used whichever session
+  or container left it. The usage, profile and credits endpoints, the borrowed
+  `claude-cli` User-Agent and the Keychain read are gone. Anthropic does not
+  permit third-party tools to route requests through plan credentials.
+- `--refresh`, the last resort: Claude Code runs its own `/usage` (no model
+  call), and ccpace reads the result. At most once per 5 minutes per account
+  across every process that shares the store. Nothing runs it on a timer.
+- Readings carry their age: `(idle 2h 5m)` on an account, `~2d 7h` on a per-model
+  row. The 5h, the 7d and the per-model limits are dated apart. An ended window
+  reads `no session`. No advice or alert compares a live week with a 5h or
+  per-model number older than an hour. In `--json` every limit has its own
+  `observed_at`, and one whose reset has passed has the state `ended`.
+- The live views read Claude's files every minute. `--interval` now paces only
+  Codex and Sub2API, which are asked once per interval however often a view
+  redraws, failures included, and share the answer between processes.
+- **Removed:** `--hello`, the prepaid balance row, and
+  `CLAUDE_CODE_OAUTH_TOKEN` as an account. **Changed:** without
+  claude-code-statusline, Claude's numbers move only when `/usage` runs.
+  `--no-log` writes no usage data at all. `--json` no longer reports a fetch code
+  such as `"429"` for Claude; `stale` and `observed_at` say how old it is.
+- Rotating a full `usage.jsonl` while the statusline did the same could replace
+  the history with the new log. Fixed in both. A store file with a wrong type in
+  it no longer takes a view down.
+- `-f some/.credentials.json` only reads the store. The file's name maps to the
+  default account's directory, and the profile there was overwritten with the
+  other account's. A file that names no account shows no other account's usage.
+- A late event from an account or meter picker could move your selection, or fail
+  while the calendar was closing. Fixed.
+
+Also in this release:
+
+- Accounts pairs usage with local reset clocks and time remaining. Press
+  `s` to sort by scheduled reset or banked expiry and `b` for inventory.
+- `--provider sub2api` lists managed Codex accounts with separate quota
+  windows, reset inventories and histories. `--sub2api` includes local
+  accounts too. Spending a banked reset requires explicit confirmation
+  of a managed account ID. Try `--accounts --demo fleet` offline.
+- Claude limit resets are shown when Claude Code's reading lists them. The
+  block names every live grant (`resets: 7d ×1 until Tue 15 20:59 · fable ×3
+  until Mar 9`), one inside 48 h of its end becomes a `!` row, and a 7d wall
+  with a grant alive at it says `a limit reset clears it`. `--watch` sends a
+  `grant` notification at 48 h and at 12 h. Nothing redeems a grant. In the one
+  reading checked (Claude Code 2.1.357) the list was empty.
+- Bare `ccpace` prints the bars again: one block per account, Codex
+  included, then exit. `--once` and piped output are the same text, and
+  `--watch` keeps the bars live (`r` refreshes, `q` quits; notifications
+  stay Claude-only there). `--calendar` opens the Calendar view and the new
+  `--accounts` opens the Accounts overview. **Breaking for parsers:**
+  `--once` no longer prints the v0.10 `Provider / account / plan` lines;
+  use `--json`. A Codex block whose refresh failed carries its age on the
+  rule, `(stale 2h 5m · !)`, and a window that has already reset reads
+  `no session`, not its last number. Extra Codex limits tag each window
+  with its span (`gpt5h`, `gpt7d`).
+- In a terminal, a wall or budget sentence wider than the window breaks at
+  its clauses instead of wrapping mid-word; piped output is unchanged.
+  `--watch` needs a terminal on stdin as well as stdout, and SIGTERM ends
+  it (or the calendar) with the terminal restored.
+- `--demo` alone prints the bars from synthetic accounts with a pinned
+  clock and writes nothing. `--calendar --demo` and `--accounts --demo`
+  keep the interactive demo; `--watch --demo` is rejected.
+- Requests share one TLS context that verifies the chain and hostname
+  without Python 3.13's strict X.509 flag, which rejects CLI proxy CAs.
+- Plans without a 5h cap (`five_hour: null`) keep their history: the
+  ledger and the learned forecast return, and no `no session` row or
+  `5h idle` meter is drawn for a cap the plan does not have. `--json`
+  keeps its inactive `session` entry for them. A row keyed to another 7d
+  period stays off this week's ledger, as in statusline.
+- A `usage.jsonl` line that parses but is not an object is skipped; it
+  used to crash the glance for every account.
+- The live calendar clock uses the local zone, DST changes included, when
+  `CCPACE_TZ` is unset (it was UTC).
+- `--raw` and `--profile` reject `--codex-file` and `--provider codex`
+  instead of ignoring them.
+- Keep all accounts' current limits and reset times together at the top of
+  every view, including ordinary scoped usage, forecasts, credits, and reset
+  inventory. Account selection changes only the calendar/history detail below;
+  the account dropdown and selected-account usage panel are removed.
+- `-f` accepts both Claude and Codex auth files, routing by JSON contents.
+  Repeated flags and globs select a mixed-provider set without adding any
+  default accounts. Unknown formats fail explicitly rather than disappearing
+  from the account list. `--codex-file` remains supported.
+- Default discovery uses only active Claude and Codex auth files; named
+  private accounts require explicit selection. Invalid default Codex auth is
+  ignored. `-f` and `--codex-file` disable automatic discovery for both
+  providers.
+- Compact, full-width Accounts overview with scoped constraints, relevant
+  resets, observation ages, account-state counts, and a labeled weekly
+  forecast on wide terminals. Narrow rows retain status and reset details.
+- Filter accounts with `/`, inspect with Enter, and return with Escape.
+  Refresh preserves account identity and scroll position.
+- Completed accounts appear while other provider requests are still running.
+  Every account's stale/reset state updates between collections; an expired
+  reset requires confirmation rather than implying recovered allowance.
+- Show the next scheduled check.
+
 ## v0.10.0 - Accounts and Codex (2026-09-08)
 
 Claude and Codex accounts now share one usage overview. Bare `ccpace` opens

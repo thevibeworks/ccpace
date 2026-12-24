@@ -1,7 +1,8 @@
 # ccpace
 
-Claude and Codex usage calendar for your terminal. Compare accounts, inspect
-quota windows, and follow forecasts and history from your own usage.
+Claude and Codex usage in your terminal: one bar per quota window, a ledger
+of the week, and forecasts from your own usage. An interactive calendar
+adds history and alerts.
 
 [![PyPI](https://img.shields.io/pypi/v/ccpace)](https://pypi.org/project/ccpace/)
 [![Tests](https://github.com/thevibeworks/ccpace/actions/workflows/check.yml/badge.svg)](https://github.com/thevibeworks/ccpace/actions/workflows/check.yml)
@@ -23,51 +24,148 @@ Requires [uv](https://docs.astral.sh/uv/), macOS or Linux, and a terminal.
 Python 3.11 or later is resolved by uv.
 
 ```sh
-uvx ccpace --demo             # synthetic accounts; no login needed
-uvx ccpace                    # your accounts and calendar
-uvx ccpace --once             # one snapshot, then exit
+uvx ccpace --demo             # synthetic accounts as bars; no login needed
+uvx ccpace                    # your accounts as bars, then exit
+uvx ccpace --watch            # the same bars, live; r refreshes, q quits
+uvx ccpace --calendar         # interactive calendar (--accounts: overview)
 uvx ccpace --json             # provider-aware JSON for scripts
+uvx ccpace --refresh          # have Claude Code take a fresh reading first
 ```
 
-Upgrade an existing uv installation with `uv tool upgrade ccpace`, or run
-`uvx --refresh ccpace`. The calendar is the interactive default;
-`--watch` and `--calendar` open the same experience. Piped output stays
-noninteractive. `--raw` retains the legacy Claude JSON response;
-`--json` now returns schema 1 with an `accounts` array.
+**ccpace makes no request to Anthropic and uses no Claude token.** It shows what
+Claude Code already has on this machine. For live 5h and 7d numbers, install
+[claude-code-statusline](https://github.com/thevibeworks/claude-code-statusline),
+which records what Claude Code hears with every response. Without it, ccpace
+shows the last `/usage` you ran. See [Where Claude's numbers come
+from](#where-claudes-numbers-come-from).
 
-Claude Code credentials are discovered from `~/.claude/.credentials*.json`.
-Both `.credentials.work.json` and `work.credentials.json` name an account;
-`-f PATH` selects explicit Claude credential files.
+```text
+── [20x] work ────────────────────────────────────────────────────────────────
+5h     88% ████▓▓▓▓░░  2h 40m   @10:00              1.9x
+7d     38% ███▒▒▒▒▒░░  18h 40m  @Wed 9 02:00        0.4x
+fable  57% █████▒▒▒░░  18h 40m  @Wed 9 02:00        0.6x
+$$      0% ░░░░░░░░░░  12.40/100.00 USD extra
+           ▂▂▁▂▂ ▂▂▁▂▂ ▂▂▂▁ ▁▂▁▂▂ ▂▂▁▂▂ ▂▂▁▂▂▮▯▯▯▯
+ !  5h pace 1.9x - cap ~07:39, 2h 20m before reset
+           budget: ~4 windows left · 15.5%/window stays even · lands ~61% on your pattern
 
-Codex OAuth files are discovered from `CODEX_HOME/auth*.json` (default
-`~/.codex`), including `auth.json` and named `auth.work.json` files. Use
-`--codex-file PATH` for explicit sources and `--provider claude` or
-`--provider codex` to filter collection. Subscription logins are required;
-API keys do not expose the same included usage allowances.
+── [codex pro] work ──────────────────────────────────────────────────────────
+5h     31% ███▒░░░░░░  2h 40m   @10:00              0.7x
+7d     64% ██████▒▒░░  18h 40m  @Wed 9 02:00        0.7x
+```
+
+That is part of `ccpace --demo` (synthetic accounts, pinned clock) with
+times in US Pacific; yours print in your local zone or `CCPACE_TZ`. Bare
+`ccpace` prints one block per account and exits, the same text as `--once`
+and as piped output. `--watch` redraws it on each check; an 80x24 terminal
+holds about two accounts, so for more use a taller one or `--accounts`. A bar
+merges usage with elapsed time: `█` both passed, `▓` usage ahead of time,
+`▒` time ahead of usage, `░` untouched; then remaining time, reset clock,
+and pace. The row under 7d is the week, one cell per 5h slot; the lines
+below it are walls and the budget. [DESIGN.md](DESIGN.md) has the grammar.
+Codex accounts get the same rows. A plan without a 5h cap has no 5h row.
+
+`--calendar` opens the interactive calendar and `--accounts` opens it on
+the accounts overview. `--raw` retains the legacy Claude JSON response;
+`--json` returns schema 1 with an `accounts` array. Upgrade an existing
+uv installation with `uv tool upgrade ccpace`, or run `uvx --refresh ccpace`.
+
+Default discovery uses only Claude's active `.credentials.json` under
+`CLAUDE_CONFIG_DIR` (default `~/.claude`) and Codex's active `auth.json`
+under `CODEX_HOME` (default `~/.codex`). Named/private account files are
+never scanned automatically. On macOS, where the login is in the Keychain,
+Claude Code's own state file says which account is signed in; ccpace does not
+open the Keychain.
+
+Missing, unreadable, malformed, or API-key-only default Codex auth is
+ignored. Local validation requires an OAuth access token and account ID;
+provider authentication failures for an otherwise configured account remain
+visible with a sign-in error.
+
+`-f PATH` selects either Claude or Codex files, detecting the provider from
+the JSON contents. Repeat `-f`, pass several paths after it, or use globs
+to select accounts across both providers. `--codex-file` remains available
+as an explicitly typed Codex option.
+**Either option disables all automatic discovery**, including the other
+provider. Both `.credentials.work.json` and `work.credentials.json` name a
+Claude account. Explicitly selected invalid files
+report errors instead of falling back to unrelated accounts.
+Use `--provider claude` or `--provider codex` to filter collection.
 
 ```sh
 ccpace --provider codex --codex-file ~/.codex/auth.work.json
 ccpace --provider claude
+ccpace -f ~/.claude/.credentials.work.json
+ccpace -f ~/.claude/work.credentials.json -f ~/.codex/auth.team.json
 ```
 
-Codex collection uses account-scoped, read-only usage requests. It does not
+Local Codex collection uses account-scoped, read-only usage requests. It does not
 switch the active Codex account, rewrite auth files, redeem resets, or buy
 credits. Expired tokens require signing in through the CLI or account
 manager that owns the auth file. Banked-reset counts and expiries are
 shown separately from paid credit balances when available.
 
+### Managed Codex accounts on Sub2API
+
+```sh
+./bin/ccpace --accounts --demo fleet       # eight synthetic accounts
+./bin/ccpace --accounts --provider sub2api # managed accounts only
+./bin/ccpace --accounts --sub2api          # include local accounts
+./bin/ccpace --provider sub2api --json     # one record per account
+```
+
+Configure `SUB2API_BASE_URL` with the HTTPS origin and `SUB2API_ADMSC` with a
+scoped key in the ignored `.env` beside `ccpace.py`. Use `SUB2API_LABEL` for
+the display name. Installed packages can use `CCPACE_ENV_FILE` to point at a
+private file. Exported variables take precedence. Keep the file owner-only
+with `chmod 600 .env`. ccpace reads only the names above: an
+administrator key kept in the same file is never sent.
+
+For monitoring, grant `accounts.read` and `openai.quota.read` for platform
+`openai`, type `oauth`, and the intended groups. **An empty account type
+list matches no accounts.** Add `openai.quota.reset` only for operators who
+can spend a banked reset. Server access is opt-in. Both `--once` and
+`--watch` support the same provider flags.
+
+Press **s** in Accounts to cycle through source order, the next scheduled
+reset, and the earliest expiring banked reset. **b** shows the selected
+account's inventory and local expiry times. For an eligible Sub2API account,
+type its numeric ID and press Enter to spend one reset. Escape cancels.
+The action is irreversible. ccpace checks the account and quota again,
+submits once and refreshes. If the result is uncertain, verify the inventory
+before trying again. Local accounts and demos have no spend action.
+
+![Synthetic managed Codex accounts](docs/calendar-previews/fleet-120.png)
+
 ## Accounts
 
-Several accounts open in a comparison table; one account opens directly
-in its calendar. Each row shows the provider, short-window usage, weekly
-usage, and, on wide terminals, the next reset. Selection changes only
-what ccpace displays. It does not change any agent's login.
+All accounts' current usage appears together at the top. Every reported
+limit has its percentage and reset visible, including scoped allowances
+that have not reached a warning threshold. Rows also show observation age,
+weekly outlook, paid credits, and banked resets when available. You do not
+need to select an account to see its usage.
+
+`ccpace --accounts` opens this overview with details closed;
+`ccpace --calendar` opens the calendar below the same live table, and `0`
+returns to the overview. The live table stays above Calendar, History, and
+Alerts. Selecting a row changes only the detail below; the other accounts'
+usage remains in place. Summary counts describe accounts with caps,
+pressure, stale data, or pending reset confirmation; percentages are never
+added across accounts. Selection does not change any agent's login.
+
+Press `/` to filter by provider, account, managed ID, or plan. Enter finishes filtering.
+Enter on a row opens its calendar. Escape clears the filter or returns from
+the calendar to Overview. Narrow terminals stack all of an account's limits
+within its row. The live table scrolls independently when space is limited.
+Unknown usage is `—`; `idle` means no active window.
 
 ![Claude and Codex accounts](https://raw.githubusercontent.com/thevibeworks/ccpace/main/docs/calendar-previews/accounts-120.png)
 
 Stable provider/account identity keeps same-named accounts separate.
 Verified duplicate sources for the same account share a row. Failed
 refreshes retain only that account's prior observations and timestamp.
+Completed accounts update immediately while other requests are still in
+flight. Refresh preserves the selected account and scroll position.
 
 ## Calendar
 
@@ -109,6 +207,9 @@ through `COLORFGBG` when it is available.
 | --- | --- |
 | Select an interval | Arrow keys |
 | Accounts | `0` |
+| Filter accounts / clear filter | `/` / Escape |
+| Cycle reset sort order in Accounts | `s` |
+| Inspect banked resets | `b` |
 | Hourly detail / back | Enter / Escape |
 | Previous / next week | `[` / `]` |
 | Today | `t` |
@@ -124,8 +225,8 @@ horizontal wheel events or Shift+wheel pan weeks with momentum coalescing.
 Gesture availability depends on the terminal. Compact terminals keep the calendar
 and move details below it; narrow terminals use a daily agenda.
 
-Demo scenarios: `mixed`, `weekly`, `scoped`, `stale`, `cold`, `reset`,
-`credits`, `rebase`, and `weekly-only`. `d` cycles scenarios; `r` advances
+Demo scenarios include `mixed`, `weekly`, `scoped`, `stale`, `cold`, `reset`,
+`credits`, `rebase`, `weekly-only`, and `fleet`. `d` cycles scenarios. `r` advances
 the synthetic clock five minutes. Demo mode reads no credentials, makes
 no provider requests, writes no usage or alert state, and sends no notifications.
 
@@ -137,9 +238,15 @@ ccpace --calendar --bark https://api.day.app/YOUR_KEY
 ccpace --calendar --notifier ./notify-usage.sh
 ```
 
-These options also work with `--watch`. Bare `--bark` uses `BARK_KEY` and
+These options also work with `--watch`, which notifies for Claude accounts;
+Codex alerts come from the calendar. Bare `--bark` uses `BARK_KEY` and
 `BARK_SERVER`. Environment equivalents: `CCPACE_NTFY`, `CCPACE_BARK`,
 `CCPACE_NOTIFIER`, `CCPACE_INTERVAL`, `CCPACE_THRESHOLD`, and `CCPACE_TZ`.
+
+`--watch` also sends a `grant` event when a Claude limit reset nears its
+end unused: once inside 48 hours, again inside 12. Its `data` carries
+`grant_id`, `grant_label`, `stage` (`warn`/`urgent`), `resets_left` and
+`clears`. Spend Claude resets on claude.ai/settings/usage.
 
 Custom notifiers receive JSON on stdin with `id`, `event`, `account`, and
 `data`. Calendar events add stable condition and transition IDs, provider,
@@ -154,12 +261,39 @@ Weekly underuse thresholds are experimental: 20 points to enter, 15 to clear.
 
 ## Data and limits
 
-Usage comes from the same undocumented OAuth endpoints Claude Code uses,
-not transcript token estimates. Samples and fetch caches are shared with
-[claude-code-statusline](https://github.com/thevibeworks/claude-code-statusline)
-under `~/.claude/statusline`. Claude history is partitioned by account UUID;
-directory placement alone is not identity. The calendar requires a known
-account UUID before displaying history.
+### Where Claude's numbers come from
+
+| Numbers | Source | Fresh when |
+| --- | --- | --- |
+| 5h and 7d | the store claude-code-statusline keeps from what Claude Code hands it | any session on the account gets a response |
+| Per-model weekly limits, extra usage | the reading Claude Code keeps in `.claude.json` | someone runs `/usage` |
+| Account, plan, subscription date | the login Claude Code keeps on disk | you sign in |
+
+The store is `~/.claude/statusline`, shared with
+[claude-code-statusline](https://github.com/thevibeworks/claude-code-statusline).
+History is partitioned by account UUID, and the newest reading for an account is
+used whichever session or container left it. A file that names another account
+is never shown as yours.
+
+A reading older than 30 minutes says so: `(idle 2h 5m)` on the account, or
+`~2d 7h` on a per-model row. Send a message in Claude Code to move 5h and 7d; run
+`/usage` there to move the rest. `ccpace --refresh` does that for you. It runs
+Claude Code's own `/usage` (`claude -p "/usage"`: no model call, no tokens), so
+Claude Code makes the request with its own login and limits. It works for the
+account signed in here, needs Claude Code 2.1.273 or newer, and asks at most once
+per 5 minutes per account, across every ccpace that shares the store. Nothing
+runs it on a timer.
+
+What this gives up: usage from claude.ai or another machine shows only once
+Claude Code hears about it here.
+
+Up to v0.10 ccpace called Anthropic's usage endpoints with Claude Code's token,
+and refreshed that token itself. That could sign you out of Claude Code: the
+refresh token changes on every use, so a second program that spends it can leave
+Claude Code with a dead one. Anthropic also
+[does not permit](https://code.claude.com/docs/en/legal-and-compliance)
+third-party tools to route requests through plan credentials. **Upgrade every
+machine that still runs an older ccpace.**
 
 Codex observations use `providers/codex/accounts/<opaque-id>/` beneath the
 same data root, with separate usage caches and history. The key includes
@@ -168,11 +302,12 @@ identity. Tokens, email addresses, and raw auth payloads are not written
 to these files. Codex forecasts train only on that account's quota samples;
 transcript cost is not converted to subscription usage.
 
-`CCPACE_DATA_DIR` relocates the store; `--no-log` disables usage-sample
-logging. Derived caches and calendar alert state still update. Fetching
-uses the shared cache, activity gating, and reset boundaries; errors retain
-the last observation with its age. The default interval is 15 minutes,
-with jitter and a 60-second minimum.
+`CCPACE_DATA_DIR` relocates the store; `--no-log` writes no usage data at all.
+Claude's files are read again every minute. Codex and Sub2API are asked every
+15 minutes by default (`--interval`, 60-second minimum), shared between ccpace
+processes, and five seconds after a window resets. Redrawing never makes a
+request. `r` asks them now. Errors and `Retry-After` keep the last observation
+with its age; passing a reset never fabricates a fresh allowance.
 
 Subscription percentages are not interchangeable credit balances. A model
 can consume both its scoped allowance and the shared limits. A 5h cap does
@@ -180,9 +315,9 @@ not imply a depleted week, and a scoped cap does not imply every model is
 blocked. Paid continuation and session-specific modes require their own
 evidence. ccpace does not promise capacity or a particular continuation path.
 
-Provider endpoints can change. Forecasts are estimates. API requests are
-read-only except expired-token refresh, which writes the refreshed OAuth
-token back to the credentials file. Local usage data stays local; enabled
+Provider endpoints can change. Forecasts are estimates. Monitoring uses
+read-only requests to Codex and Sub2API, and none to Anthropic. The interactive Sub2API reset is a separate, confirmed write.
+Local usage data stays local. Enabled
 notifications send messages to the destinations you configure.
 
 ## Claude Code plugin
@@ -192,9 +327,9 @@ notifications send messages to the destinations you configure.
 /plugin install ccpace@ccpace
 ```
 
-The `/ccpace` skill uses `--once` or `--json` in a conversation. Interactive calendar
-and watch views run in a separate terminal. Use the full package or checkout
-for the account/provider experience.
+The `/ccpace` skill reads `--once` (the bars) or `--json` in a conversation.
+`--watch`, `--calendar`, and `--accounts` run in a separate terminal. Use the
+full package or checkout for the account/provider experience.
 
 ## Verify and contribute
 
@@ -229,9 +364,10 @@ MIT. Unofficial; not affiliated with Anthropic.
 
 # Usage calendar
 
-Available in ccpace 0.10.0 as the default interactive view. Multiple
-accounts open an Accounts overview; `--once` and `--json` are noninteractive.
-All screen values and account labels below are synthetic.
+`ccpace --calendar` opens the Calendar view and `ccpace --accounts` the
+Accounts overview. Bare `ccpace`, `--once`, and `--watch` print the bars
+instead; `--json` is noninteractive. All screen values and account labels
+below are synthetic.
 
 The implementation provides one calendar view with interval totals
 and hourly patterns, live collection, synthetic scenarios, day inspection,
@@ -298,8 +434,21 @@ allowance is exhausted. It claims a continuation path only with evidence.
 
 ## First screen
 
-One selected account, with a compact account switcher. Keep its current
-limits pinned above the calendar, even when inspecting history. The
+All accounts' current usage stays together at the top, above navigation
+and optional details. Every reported short, weekly, and scoped allowance
+shows its usage and reset even when it is not under pressure. Account rows
+also show observation age, weekly forecast and its basis, paid credits,
+and banked reset inventory when available. Narrow terminals stack the
+limits within each row. No account selection is required to see usage.
+Summary counts describe accounts, never combined quota balances. `/` filters
+provider, account, and plan; Enter opens the selected account's calendar.
+Account order and selection remain stable across refreshes. `--accounts`
+starts in Overview with the lower detail pane closed. The same
+live table remains above Calendar, History, and Alerts; it scrolls
+independently when necessary. Selecting an account changes the lower
+detail pane, never which accounts' usage is displayed above.
+
+`--calendar` opens the selected account's calendar under the live table. The
 calendar opens on the local civil week containing today; quota resets are
 events within that calendar, not calendar boundaries.
 
@@ -327,14 +476,15 @@ Daily totals may accompany the columns when space permits.
 
 ## Interaction and layout
 
-- Accounts is the starting view with multiple accounts. Selection is
+- Accounts is the starting view with `--accounts`. Selection is
   display-only, keyed by provider and account identity. `0` opens Accounts;
   `1`, `2`, and `3` retain Calendar, History, and Alerts. Ctrl+PageUp/PageDown
   cycles views. Single click selects, double-click drills in, and date
   heading clicks select a day. Horizontal wheel and Shift+wheel pan dates.
-- Calendar is the default view. Left/right selects a day; up/down selects
-  a time band. Enter opens the day inspector; Escape returns with selection
-  preserved. The account picker preserves the selected date where possible.
+- Calendar is the starting view with `--calendar`. Left/right selects a
+  day; up/down selects a time band. Enter opens the day inspector; Escape
+  returns with selection preserved. Changing the account for detail
+  preserves the selected date.
 - The inspector expands the day to hourly detail, with separate 5h, 7d all,
   and scoped tracks. Reset markers and cap observations align to one clock.
 - Calendar metric selection defaults to aggregate weekly burn. Switching
@@ -347,9 +497,15 @@ Daily totals may accompany the columns when space permits.
 - Alerts lists condition transitions and delivery state. Acknowledging a
   warning suppresses repeat attention for that condition; it does not hide
   the current cap or mark the condition resolved.
-- Refresh requests a fresh observation through the existing shared fetch
-  discipline. Browsing, changing metrics, and selecting accounts read local
+- Refresh reads Claude's files again and asks Codex and Sub2API for a fresh
+  observation. Browsing, changing metrics, and selecting accounts read local
   state; they do not trigger network traffic.
+- Claude's files are read every minute and take no request. The other providers
+  are asked every 15 minutes, or five seconds after a reset when sooner. A
+  one-second screen timer updates the next-check clock and notices
+  freshness/reset transitions for every account. Completed accounts publish
+  before the rest of the batch finishes; failures retain their own prior
+  observations. Cooldowns apply to scheduled and manual refreshes.
 - At 120 columns, the inspector can sit beside the calendar. At 80 columns,
   it replaces the calendar body. At narrow widths the same dates become an
   agenda list. Short terminals scroll the body while retaining identity,
@@ -388,10 +544,31 @@ Claude retains its shared statusline records. Codex stores quota-only
 observations under a provider/account namespace, using a workspace and user
 identity key or a source-specific key when user claims are unavailable.
 Codex collection reads the direct OAuth usage endpoint, matching CodexBar's
-documented route; named auth files can be monitored without account switching.
+documented route; explicitly selected named auth files can be monitored
+without account switching. Default discovery reads only the active auth file
+for each provider, ignoring invalid default Codex auth. Any `-f` or
+`--codex-file` selection disables discovery of unselected accounts.
 The parser uses reported durations and keeps optional reset timestamps.
-Banked reset inventory is read-only. No credentials are rewritten or reset
-credits redeemed. New Codex history starts empty.
+Local Codex credentials and banked resets stay read-only. New Codex
+history starts empty.
+
+### Sub2API
+
+Explicitly select `--provider sub2api` for managed accounts or `--sub2api`
+to add them to a local selection. The collector pages through OpenAI OAuth
+accounts and reads each account's quota with the scoped key. It keeps the
+account's numeric ID tied to its HTTPS origin. A failed quota read retains
+only that account's last observation and marks it stale.
+
+Each meter pairs usage with its local reset clock and time remaining.
+The banked count and earliest known expiry describe consumable resets.
+Use `s` to order rows by the next scheduled reset or banked expiry.
+Use `b` to inspect all reported expiry dates. Paid credit balances are separate.
+
+Only an explicit numeric ID confirmation can request a Sub2API reset. The
+collector rechecks the target, quota windows and banked inventory before
+submitting a single request. An ambiguous result needs verification before
+another attempt. Polling, notifications and demo mode never spend a reset.
 
 The current ledger and hour profile are useful inputs, but they are not
 yet a complete calendar evidence model. The current envelope attributes a
@@ -487,7 +664,7 @@ separately because provider behavior and fields can change.
   five-hour windows, weekly and possible model/feature limits.
 - [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans):
   paid continuation is separate from included usage.
-- [Statusline observed OAuth contract](https://github.com/thevibeworks/claude-code-statusline/blob/51ecf1723403fecc71502900ee2c5f974acb5710/docs/api/oauth-usage.md):
+- [Statusline usage payload](https://github.com/thevibeworks/claude-code-statusline/blob/51ecf1723403fecc71502900ee2c5f974acb5710/docs/api/oauth-usage.md):
   captured generic limits and Fable scope; subscription dollar fields
   observed null. Capture dates are in that document.
 - [Codex usage and pricing](https://learn.chatgpt.com/docs/pricing):
@@ -515,7 +692,7 @@ disagrees with it is wrong.
   epoch timestamps, top-level window sections). No second dialect:
   claudex's old `{ts,label,usage:{...}}` shape is read-compatible but
   never written.
-- Raw API responses are the payload; derived numbers (pace, forecast)
+- Raw usage sections are the payload; derived numbers (pace, forecast)
   live in caches, never in the log. A log you can replay beats a log
   you must trust.
 - Unknown is not zero. Gaps in the record render as unknown, and the
@@ -527,17 +704,17 @@ disagrees with it is wrong.
       usage.jsonl, *.cache            the untagged account (see identity below)
       calendar-alerts.json            bounded derived calendar conditions/events
       calendar-alerts.lock            serializes calendar notification transitions
+      refresh-<hash>.stamp            epoch of the last `--refresh` ask, per account uuid
       providers/codex/accounts/<id>/  Codex-only quota cache and history
         usage.cache                   last successful account-scoped observation
         usage.jsonl, usage.jsonl.1     quota-only samples; same 32 MiB rotation cap
         usage.lock                    serializes reads/fetch/publication per account
+      providers/sub2api/accounts/<id>/  same quota format, isolated by server and account
       accounts/<account>/             tagged / named accounts
         usage.jsonl                   append-only samples (this spec)
         usage.jsonl.1                 single rotation backup
-        usage.cache                   raw /api/oauth/usage response + fetched_at
-        usage.err                     statusline's fetch-error state (ccpace: read never, write never)
-        profile.cache                 raw /api/oauth/profile response (mtime = fetch time)
-        prepaid_credits.cache         raw prepaid credits response + fetched_at
+        usage.cache                   newest usage reading, with when and from where
+        profile.cache                 who the account is, from the login on disk
         forecast.cache                derived weekday burn profile (rebuildable)
 
 The default root deliberately equals statusline's home: same machine,
@@ -553,6 +730,14 @@ is recorded as attempted, not confirmed. Demo mode never opens this journal.
 
 ### Account identity
 
+For Sub2API the opaque key is derived from the HTTPS origin and numeric
+account ID. The cache stores quota windows, reset inventory, paid balance,
+plan and observation time. It excludes account credentials, names, email,
+IDs of redeemed credits and raw server responses. A managed JSON row adds
+`sub2api` with the numeric ID, display label, status, scheduling flag and
+shadow flag. The optional top-level `errors` array reports source failures
+or an empty authorized roster without inventing an account.
+
 `<account>` is the write key, and it is the same key statusline uses
 for the same session:
 
@@ -567,7 +752,7 @@ for the same session:
   displayed by that tag, or `default`.
 
 Directories are where a sample was WRITTEN, not who it belongs to: the
-same account lands at the root when an untagged statusline fetched, in
+same account lands at the root when an untagged statusline logged it, in
 `accounts/<tag>/` when a tagged container did, in `accounts/<alias>/`
 when an older ccpace did. Readers therefore read every store under the
 root and partition by `user.uuid`; only without a known uuid (no profile
@@ -591,8 +776,8 @@ types (forward compatibility). `timestamp` is unix epoch seconds (int).
 
     {
       "type": "usage",
-      "timestamp": 1754870000,
-      "source": "ccpace/0.1.0",          // writer + version; statusline omits
+      "timestamp": 1754870000,            // when the reading was taken
+      "source": "ccpace/0.11.0",         // writer; statusline: "stdin", "claude-code"
       "session_id": null,                 // statusline sets; ccpace watch has none
       "user": {
         "email": "...", "name": "...", "uuid": "...",
@@ -614,8 +799,16 @@ types (forward compatibility). `timestamp` is unix epoch seconds (int).
     }
 
 ccpace additions are additive only (`source`); it never renames or
-re-nests statusline fields. Terminal weekly snapshots and idle responses
-served from cache are NOT logged — the log records observations, not echoes.
+re-nests statusline fields. ccpace logs one thing: a full reading it adopted
+from Claude Code. A reading served from the store is NOT logged again — the log
+records observations, not echoes.
+
+`five_hour: null` means the plan has no 5h cap. Such a sample still counts:
+readers key it on its 7d period's 5h grid, slot
+`floor((timestamp - period_start) / 18000)`, which is the window ending at
+`period_start + (slot + 1) * 18000`, with `period_start =
+seven_day.resets_at - 604800`. A `five_hour` object whose `resets_at` is
+null is different: an idle window echoing old numbers, not a missing cap.
 
 ### type: "session_start" / "session_end" — statusline's markers
 
@@ -634,14 +827,11 @@ writer can rotate without eating the other's history. Readers read
 
 ## Caches (derived, disposable)
 
-- profile.cache: raw profile, mtime is the fetch time. TTL 24h. The
+- profile.cache: `account` and `organization`, built from `oauthAccount` in
+  Claude Code's state file when it names the signed-in account. The
   tier chip does not depend on it: `rateLimitTier` / `subscriptionType`
   are read from the credentials file itself (the CLI keeps them there),
   so a plan change shows on the next frame with no request.
-- prepaid_credits.cache: raw response + `fetched_at`. TTL 5 min in
-  statusline, 1 h in ccpace (a balance only moves on a purchase; spend
-  is already in the usage payload). Not fetched at all when the usage
-  payload says `extra_usage.credits_ever_enabled: false`.
 - forecast.cache: `{schema, computed_at, days_history, recent_24h,
   recent_48h, weekday_profile:{"0".."6"}, hour_profile:{"0".."23"}, ...}`
   — statusline's shape, and statusline computes a SUPERSET off the same
@@ -683,57 +873,55 @@ writer can rotate without eating the other's history. Readers read
   not a gate; a reader that wants to know why two caches disagree reads
   it, and a rebuild overwrites it.
 
-## Shared fetch pool
+## Shared readings
 
-usage.cache and profile.cache are not private caches — they are the
-pool. Whichever tool fetched last serves both:
+usage.cache and profile.cache are shared, not private. The contract is
+claude-code-statusline `docs/api/state-dir.md`, version 3:
 
-- Before fetching usage, read usage.cache; a `fetched_at` younger than
-  60 s IS the fetch. Samples served from the pool are not re-logged
-  (the fetcher already logged them — one observation, one record).
-- After a successful fetch, publish it: raw response + `fetched_at`,
-  written atomically (tmp + rename) so a concurrent reader never sees
-  a torn file. Same for profile.cache (raw profile, mtime is the fetch
-  time, 24 h TTL — statusline's rule).
-- Locks (`usage.lock` etc.) are advisory between statusline processes;
-  cross-tool safety comes from atomic rename, and the worst race costs
-  one duplicate fetch, never a corrupt cache.
-- usage.err is statusline's own fetch-error cooldown. ccpace neither
-  writes it (a `Retry-After: 3600` written there would freeze every
-  statusline render on the machine) nor gates on it (a poller on a
-  15-min tick has nothing to gain from sitting out an hour, and a
-  fresh usage.cache it publishes is served by statusline regardless).
-  ccpace's own failures live in memory for the run: the last usage.cache
-  is shown at any age with a `(stale <age> · !429)` badge and the next
-  poll is the retry.
+- `fetched_at` is when the account was last heard from. `five_at` and `seven_at`
+  date the two windows, `detail_at` everything else (per-model rows, extra
+  usage): the last `/usage`. `account_uuid` says whose. ccpace never shows a file that names another
+  account.
+- For one account ccpace reads every directory of the store and takes the
+  newest `fetched_at`, then adopts `cachedUsageUtilization` from Claude Code's
+  state file if that is newer than `detail_at`. Each window keeps its later
+  reading.
+- Values of an unexpected type read as "not reported".
+- Publishing is atomic (tmp + rename), so a reader never sees a torn file. The
+  worst race costs one repeated adoption, never a corrupt cache.
+- `t/test_passive.py` runs both tools on the same files and compares what they
+  write, when `CCPACE_STATUSLINE` names a `statusline.sh`.
 
 Lower-priority mode is deliberately not part of this store. Its offer,
 active state, and separate allowance are session/request facts that are not
-present in `/api/oauth/usage`. A consumer may distinguish a capped 5h window
+present in the usage reading. A consumer may distinguish a capped 5h window
 from remaining `seven_day` headroom, but must not turn that relation into a
 claim that `/low-priority` is available.
 
-## Fetch discipline (rate-limit hygiene)
+## Limit-reset grants
 
-Defaults chosen so a fleet of watchers stays invisible to the API:
+Section `cedar_ember` of the usage reading. In the one Claude Code reading
+checked (2.1.357) it was null, so grants show only if a later version fills it.
+Field contract: claude-code-statusline `docs/api/oauth-usage.md`.
 
-- usage poll: 900 s default, minimum 60 s enforced, ±10% jitter per
-  cycle (fleet watchers must not synchronize).
-- A 5h or model-scoped cap never suppresses polling: lower-priority service
-  or another model can still move the account.
-- An aggregate 7d cap with no paid path is terminal until its own reset.
-  The in-memory snapshot yields to `r` and to any newer `usage.cache`
-  published by statusline, so the optimization never hides fresh evidence.
-- any fetch failure (429, 5xx, transport): show the last cache badged
-  stale, retry on the next tick. With nothing to show at all: doubling
-  backoff from 60 s, stretched to `Retry-After` when sent, never past
-  the poll interval — the same posture as the CLI, which retries only a
-  401 and otherwise just reports the failure.
-- profile: 24 h shared TTL; only a profile that never landed is retried
-  (every 10 min). Tier comes from the credentials file, not the profile.
-- prepaid credits: 1 h TTL, skipped when credits were never enabled,
-  same backoff file discipline as statusline (`prepaid_credits.err`
-  with retry-until epoch).
+Readers treat a null or absent section as "not reported", never as "no
+grants". A grant is live while `resets_left > 0`, `starts_at <= now <
+ends_at`, and it is not `paused`. `clears` names the sections it zeroes;
+`seven_day_overage_included` is drawn as the model-scoped pool (inferred
+from one capture, where it matched Fable's weekly percent). ccpace reads
+grants and never redeems one.
+
+## Request discipline
+
+- Anthropic: none. ccpace holds no endpoint, no token use and no borrowed client
+  identity; a test fails if one appears.
+- `--refresh` runs `claude -p "/usage"`. The claim in `refresh-<hash>.stamp` is taken
+  under an exclusive lock file before the ask, holds for 300 s for every process
+  and container on the store, and is kept on failure.
+- Codex and Sub2API: 900 s default, 60 s minimum. A source asks once per
+  interval however often it is loaded, failures included, and its cached answer
+  serves every process on the store for that long. `r`, or a window reset since
+  the last ask, makes it due at once. `Retry-After` is honoured, on `r` too.
 
 ## Forecast inputs
 
@@ -898,6 +1086,20 @@ the PREDICTION is where your own behaviour takes you. Tagged `on your
 pattern` when the learned weekday walk spoke, `at this pace` when it was
 linear, so the reader always knows which model answered.
 
+A limit reset changes what a wall is. claude.ai hands out grants with end
+dates. One that is alive at the 7d wall turns `then hard stop until reset`
+into `a limit reset clears it (1 left, until Tue 15 20:59)`. One that ends
+before the wall is named, because it is gone by then. A spent week with a
+spendable grant adds `a limit reset clears it now`. The cheapest grant that
+clears a wall is the one named: a model-only reset before a full one,
+because the full one is also worth the account's wall later. A 5h cap is
+never offered a reset, since it lifts within hours. A grant inside 48 h of
+its end is a `!` row of its own, `limit reset expires ~Tue 15 20:59 unused,
+11h 1m before 7d reset · clears 7d 24%, fable 13%`. What it would hand back
+is lost at a known time, so that row is a wall too. Every other grant sits on one dim
+line, `resets: 7d ×1 until Tue 15 20:59 · fable ×3 until Mar 9`. ccpace
+reads grants and never spends one.
+
 `~6 awake` is the runway with the nights taken out. Claude Code can work
 around the clock; you cannot, and a ration that divides the pool across
 windows you sleep through asks you to hit a number lower than the one you
@@ -929,7 +1131,7 @@ A 5h cap is not a weekly cap. Its quota row says `cap`, never the occasional
 endpoint value `101%`; the reset is the useful fact once the counter binds.
 The wall row keeps the weekly pool beside it: `5h capped · 47% of 7d left · back
 @Tue 2 04:00`. Claude Code may offer `/low-priority` there, but that gated
-offer and its allowance are absent from `/api/oauth/usage`; this surface
+offer and its allowance are absent from the usage reading; this surface
 states the two counters it can prove and does not impersonate session state.
 
 ## Notifications
@@ -944,30 +1146,24 @@ climbs inside one window remain two events.
 
 ## Provenance on the rule
 
-`(cached)` the aggregate weekly pool is spent and no paid path exists,
-so this payload cannot move before its 7d reset · `(stale 12m · !429)`
-last fetch failed, numbers this old · `(idle 12m)` Claude Code did nothing
-since, so nothing was asked. A manual refresh or a newer shared cache always
-breaks `(cached)`. Never a blank block: the last cache beats an empty frame.
+`(idle 2h 5m)`: no Claude Code session has heard from the API since these
+numbers. `~2d 7h` in the pace column: this per-model limit was last read then,
+and no advice is built on it past an hour. `(stale 12m · !)` on a Codex block:
+its last request failed. Never a blank block: the last reading beats an empty
+frame. A window whose reset has passed reads `no session`, not its last number.
 
 ## Requests
 
-Ask only when the answer can have changed.
+None to Anthropic, and no use of a Claude token. The best request is the one we
+never make.
 
-- Pool first: a `usage.cache` younger than 60 s — anyone's — is the fetch.
-- Idle gate (watch): fetched before, no reset passed, no Claude Code
-  activity since (`history.jsonl`, statusline session state — across every
-  container sharing `~/.claude`) → no request; `r` overrides.
-- Reset boundaries wake the loop; the poll interval (15 min ± 10%) is the
-  ceiling, not the metronome.
-- A 5h or model-scoped cap never freezes the account: lower-priority service
-  or another model can keep moving the weekly counters.
-- Only 7d at cap with no paid path is terminal until reset. Even then, `r`
-  and a newer cache from statusline take precedence over the optimization.
-- Failure: last cache + badge, retry next tick; never a lockout, never
-  `usage.err` (that file is the statusline's).
-- Profile 24 h (tier comes from the credentials file); prepaid 1 h and
-  only when credits were ever enabled.
+- Claude is local files: the shared store, and the reading Claude Code keeps in
+  `.claude.json`. Read again every 60 s.
+- `--refresh` is the last resort. Claude Code runs its own `/usage`, as itself.
+  A person asks for it; no timer does. One ask per account per 5 minutes across
+  every process on the store, and a failure keeps the claim.
+- Codex and Sub2API: once per interval however often a view redraws, failures
+  included. `r` or a window reset makes them due. Processes share the answer.
 
 ## Words
 
@@ -1006,6 +1202,114 @@ claude-code-statusline. Do not infer account identity from directory names.
 ---
 
 # Changelog
+
+## v0.11.0 - No requests to Anthropic (2026-12-24)
+
+**Upgrade if you run any older ccpace: it could sign you out of Claude Code.**
+ccpace refreshed Claude Code's login itself when the token was about to expire.
+The refresh token changes on every use. Claude Code guards that with a lock and
+a second look at the file; ccpace had neither, so when both refreshed at once, or
+ccpace's write was lost, Claude Code was left with a spent token and asked you to
+sign in again. That code is deleted. ccpace no longer writes a credentials file or
+uses a Claude token for anything.
+
+- **Claude usage takes no request.** 5h and 7d come from the store
+  claude-code-statusline (v0.42+) keeps from what Claude Code hands it with every
+  response. Per-model limits, extra usage, plan and account come from what Claude
+  Code keeps on disk. The newest reading for an account is used whichever session
+  or container left it. The usage, profile and credits endpoints, the borrowed
+  `claude-cli` User-Agent and the Keychain read are gone. Anthropic does not
+  permit third-party tools to route requests through plan credentials.
+- `--refresh`, the last resort: Claude Code runs its own `/usage` (no model
+  call), and ccpace reads the result. At most once per 5 minutes per account
+  across every process that shares the store. Nothing runs it on a timer.
+- Readings carry their age: `(idle 2h 5m)` on an account, `~2d 7h` on a per-model
+  row. The 5h, the 7d and the per-model limits are dated apart. An ended window
+  reads `no session`. No advice or alert compares a live week with a 5h or
+  per-model number older than an hour. In `--json` every limit has its own
+  `observed_at`, and one whose reset has passed has the state `ended`.
+- The live views read Claude's files every minute. `--interval` now paces only
+  Codex and Sub2API, which are asked once per interval however often a view
+  redraws, failures included, and share the answer between processes.
+- **Removed:** `--hello`, the prepaid balance row, and
+  `CLAUDE_CODE_OAUTH_TOKEN` as an account. **Changed:** without
+  claude-code-statusline, Claude's numbers move only when `/usage` runs.
+  `--no-log` writes no usage data at all. `--json` no longer reports a fetch code
+  such as `"429"` for Claude; `stale` and `observed_at` say how old it is.
+- Rotating a full `usage.jsonl` while the statusline did the same could replace
+  the history with the new log. Fixed in both. A store file with a wrong type in
+  it no longer takes a view down.
+- `-f some/.credentials.json` only reads the store. The file's name maps to the
+  default account's directory, and the profile there was overwritten with the
+  other account's. A file that names no account shows no other account's usage.
+- A late event from an account or meter picker could move your selection, or fail
+  while the calendar was closing. Fixed.
+
+Also in this release:
+
+- Accounts pairs usage with local reset clocks and time remaining. Press
+  `s` to sort by scheduled reset or banked expiry and `b` for inventory.
+- `--provider sub2api` lists managed Codex accounts with separate quota
+  windows, reset inventories and histories. `--sub2api` includes local
+  accounts too. Spending a banked reset requires explicit confirmation
+  of a managed account ID. Try `--accounts --demo fleet` offline.
+- Claude limit resets are shown when Claude Code's reading lists them. The
+  block names every live grant (`resets: 7d ×1 until Tue 15 20:59 · fable ×3
+  until Mar 9`), one inside 48 h of its end becomes a `!` row, and a 7d wall
+  with a grant alive at it says `a limit reset clears it`. `--watch` sends a
+  `grant` notification at 48 h and at 12 h. Nothing redeems a grant. In the one
+  reading checked (Claude Code 2.1.357) the list was empty.
+- Bare `ccpace` prints the bars again: one block per account, Codex
+  included, then exit. `--once` and piped output are the same text, and
+  `--watch` keeps the bars live (`r` refreshes, `q` quits; notifications
+  stay Claude-only there). `--calendar` opens the Calendar view and the new
+  `--accounts` opens the Accounts overview. **Breaking for parsers:**
+  `--once` no longer prints the v0.10 `Provider / account / plan` lines;
+  use `--json`. A Codex block whose refresh failed carries its age on the
+  rule, `(stale 2h 5m · !)`, and a window that has already reset reads
+  `no session`, not its last number. Extra Codex limits tag each window
+  with its span (`gpt5h`, `gpt7d`).
+- In a terminal, a wall or budget sentence wider than the window breaks at
+  its clauses instead of wrapping mid-word; piped output is unchanged.
+  `--watch` needs a terminal on stdin as well as stdout, and SIGTERM ends
+  it (or the calendar) with the terminal restored.
+- `--demo` alone prints the bars from synthetic accounts with a pinned
+  clock and writes nothing. `--calendar --demo` and `--accounts --demo`
+  keep the interactive demo; `--watch --demo` is rejected.
+- Requests share one TLS context that verifies the chain and hostname
+  without Python 3.13's strict X.509 flag, which rejects CLI proxy CAs.
+- Plans without a 5h cap (`five_hour: null`) keep their history: the
+  ledger and the learned forecast return, and no `no session` row or
+  `5h idle` meter is drawn for a cap the plan does not have. `--json`
+  keeps its inactive `session` entry for them. A row keyed to another 7d
+  period stays off this week's ledger, as in statusline.
+- A `usage.jsonl` line that parses but is not an object is skipped; it
+  used to crash the glance for every account.
+- The live calendar clock uses the local zone, DST changes included, when
+  `CCPACE_TZ` is unset (it was UTC).
+- `--raw` and `--profile` reject `--codex-file` and `--provider codex`
+  instead of ignoring them.
+- Keep all accounts' current limits and reset times together at the top of
+  every view, including ordinary scoped usage, forecasts, credits, and reset
+  inventory. Account selection changes only the calendar/history detail below;
+  the account dropdown and selected-account usage panel are removed.
+- `-f` accepts both Claude and Codex auth files, routing by JSON contents.
+  Repeated flags and globs select a mixed-provider set without adding any
+  default accounts. Unknown formats fail explicitly rather than disappearing
+  from the account list. `--codex-file` remains supported.
+- Default discovery uses only active Claude and Codex auth files; named
+  private accounts require explicit selection. Invalid default Codex auth is
+  ignored. `-f` and `--codex-file` disable automatic discovery for both
+  providers.
+- Compact, full-width Accounts overview with scoped constraints, relevant
+  resets, observation ages, account-state counts, and a labeled weekly
+  forecast on wide terminals. Narrow rows retain status and reset details.
+- Filter accounts with `/`, inspect with Enter, and return with Escape.
+  Refresh preserves account identity and scroll position.
+- Completed accounts appear while other provider requests are still running.
+  Every account's stale/reset state updates between collections; an expired
+  reset requires confirmation rather than implying recovered allowance.
+- Show the next scheduled check.
 
 ## v0.10.0 - Accounts and Codex (2026-09-08)
 
